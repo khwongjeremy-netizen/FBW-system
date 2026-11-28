@@ -722,7 +722,8 @@ class LinearCollectiveModel:
         ct = p['CT_reference'] + p['k_theta_per_deg'] * (theta - p['theta_reference_deg'])
         if not math.isfinite(ct) or ct < 0:
             return fail('Linear approximation produced negative/nonfinite CT; no extrapolated thrust available')
-        return dict(calculated(ct, 'CT = CT_reference + k_theta * (theta - theta_reference)'), **metadata)
+        return dict(calculated(ct, 'CT = CT_reference + k_theta * (theta - theta_reference)'),
+                    ct_parameters={name: p[name] for name in names}, **metadata)
 
 
 def calculate_collective_proprotor(side, aircraft, environment, theta, model=None, *, allow_illustrative=False):
@@ -3169,6 +3170,48 @@ def transition_airframe_loads(state, environment, row, polar):
                                       for side in ('left', 'right')))
 
 
+def transition_demo_force_inputs(row, *, nasa):
+    """Describe what the planar balance includes and what the load audit leaves open."""
+    entries = []
+    for side in ('left', 'right'):
+        thrust_source = row.get(f'{side}_rotor_t_source', '')
+        for axis in 'thy':
+            prefix = f'{side}_rotor_{axis}'
+            value = row.get(f'{prefix}_n') if nasa or axis != 't' else row[f'{side}_thrust_n']
+            if value is None:
+                status = 'UNAVAILABLE'
+            elif axis == 't' and (not nasa or thrust_source.startswith('Held Phase 1 axial thrust')):
+                status = f'HELD from Phase 1 ({value:g} N, planar balance input)'
+            else:
+                role = 'planar balance input' if nasa else 'diagnostic only, excluded from planar balance'
+                status = f"{row[f'{prefix}_status']} ({value:g} N, {role})"
+            if axis in 'hy' and not nasa and value is None:
+                status += ' and excluded from planar balance'
+            entries.append(f'{side.title()} rotor {axis.upper()} — {status}')
+
+    for name in ('lift', 'drag'):
+        status = 'UNAVAILABLE' if row[f'{name}_n'] is None else row['aero_status']
+        entries.append(f'Wing {name} — {status}')
+    weight = 'UNAVAILABLE' if row['aircraft_weight_n'] is None else 'CALCULATED from ASSUMED fixed XML design gross mass'
+    entries.append(f'Weight — {weight}')
+    for label, key in (
+        ('Wake-immersed wing loads', 'wing_wake_status'), ('Wing sideslip loads', 'wing_lateral_status'),
+        ('Complete fuselage loads', 'airframe_fuselage_status'),
+        ('Horizontal tail loads', 'airframe_horizontal_tail_status'),
+        ('Vertical tail loads', 'airframe_vertical_tail_status'),
+        ('Spinner drag', 'spinner_status'), ('Pylon sideslip drag', 'pylon_sideslip_status'),
+        ('Pylon interference drag', 'pylon_interference_status'),
+        ('Fuselage extra drag and gear pod drag', 'fuselage_drag_component_status'),
+    ):
+        entries.append(f'{label} — {row[key]} (excluded from planar balance)')
+    aileron_lift = row['wing_aileron_lift_n']
+    aileron_status = 'UNAVAILABLE' if aileron_lift is None else f'CALCULATED ({aileron_lift:g} N)'
+    entries.append(f'Wing aileron lift — {aileron_status} (excluded from planar balance)')
+    entries.append('Ground effect and complete aircraft side force and CG moments — '
+                   'UNAVAILABLE and excluded from planar balance')
+    return ' | '.join(entries)
+
+
 def simulate_transition(takeoff, aircraft, environment, polar, duration_s, timestep_s, end_angles, *,
                         pitch_attitude_deg=None, rotor_flow_provider=None, illustrative_rotor_flow=False,
                         heading_deg=None, prescribed_velocity_mps=None, prescribed_start_height_m=None,
@@ -3232,10 +3275,12 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
         prescribed_start_height_m, initial_velocity_mps, prescribed_velocity_mps, prescribed_start_angles_deg))
     retained_start = 'PHASE 1 RETAINED STATE' if retains_handoff else 'PHASE 2 INITIAL STATE RETAINED'
     result['retained_start'] = retained_start
+    handoff_model_status = ('ILLUSTRATIVE / SOFTWARE FIXTURE' if fixture else
+                            'REDUCED VERTICAL LOAD MODEL' if reduced_phase1_loads else takeoff['motion']['status'])
     start_audit = dict(phase1_handoff_height_agl_m=handoff.height_agl_m,
                        phase1_handoff_up_mps=handoff.vertical_velocity_mps,
                        phase1_handoff_status=takeoff['motion']['takeoff_status'],
-                       phase1_handoff_model_status='ILLUSTRATIVE / SOFTWARE FIXTURE' if fixture else takeoff['motion'].get('status'),
+                       phase1_handoff_model_status=handoff_model_status,
                        phase1_handoff_left_nacelle_deg=handoff.left_nacelle_angle_deg,
                        phase1_handoff_right_nacelle_deg=handoff.right_nacelle_angle_deg,
                        phase2_start_height_source=('USER-PRESCRIBED' if prescribed_start_height_m is not None else
@@ -3266,9 +3311,32 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
         assumptions.append('Fixed-attitude diagnostic uses p = q = r = 0 rad/s.')
     elif any(rates):
         assumptions.append('Supplied nonzero body rates apply at the initial evaluation only. Later rates are unavailable.')
-    if demonstration:
-        assumptions.append('The planar fixture advances heading-level forward and up only. It omits installed wake, tail, fuselage, '
-                           'lateral loads, and all rotational response. Axial T is held per rotor from Phase 1.')
+    if wants_demo and not prescribed:
+        assumptions.append('Illustrative software test only. XV-15 aircraft performance is UNVALIDATED. '
+                           'The planar integrator advances heading-level forward and up only.')
+        if reduced_phase1_loads:
+            assumptions.append("Phase 1 load assumptions — " + takeoff['excluded_loads'])
+        fixture_details = []
+        for side in ('left', 'right'):
+            rotor = takeoff[side]
+            parameters, bounds = rotor.get('ct_parameters'), rotor.get('pitch_bounds')
+            if 'ILLUSTRATIVE' in (rotor.get('calibration_status') or '') and parameters and bounds:
+                values = ', '.join(f'{key} = {value:g}' for key, value in parameters.items())
+                fixture_details.append(f"Phase 1 collective fixture — {values}. {rotor.get('source', '')}. "
+                                       f"{rotor.get('condition', '')}. Pitch input guard {bounds['minimum_deg']:g} to "
+                                       f"{bounds['maximum_deg']:g}° ({bounds['basis']}).")
+        assumptions.extend(dict.fromkeys(fixture_details))
+        if fixture_details:
+            pitches = []
+            for side in ('left', 'right'):
+                pitch = rotor_input_number(takeoff[side].get('theta_deg'))
+                pitches.append(f'{side} unavailable' if pitch is None else f'{side} {pitch:g}°')
+            assumptions.append('Phase 1 held collective commands — ' + ', '.join(pitches) + '.')
+        if not nasa or rotor_flow_provider is None:
+            assumptions.append('Axial T is held per rotor from Phase 1 wherever available. Installed rotor thrust response is unavailable.')
+        if not nasa:
+            assumptions.append('The axial thrust projection uses nacelle angles in the heading-level plane. '
+                               'In-plane rotor H and Y are excluded from this balance.')
         if polar is None:
             assumptions.append(f'Wing uses constant CL = {SIMPLIFIED_TRANSITION_CL:.2f}, CD = {SIMPLIFIED_TRANSITION_CD:.2f}, '
                                'XML wing area, upward lift and rearward drag from planar dynamic pressure.')
@@ -3276,18 +3344,19 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
             assumptions.append('Wing uses the user polar, XML incidence and the heading-level chord-plane wind projection.' +
                                (' Missing pitch is treated as level only in the user-polar wing formula.'
                                 if pitch_attitude_deg is None else ''))
-        if illustrative_rotor_flow:
-            assumptions.append('Legacy rotor-flow fixture supplies H = Y = 0 N per rotor and uses the full NASA wing-pylon '
-                               'reference area (181 ft²) for planar freestream forces, with the wake footprint omitted.')
-            if nasa:
-                flap, flaperon = polar.flap_pair
-                assumptions.append(f'Wing lookup holds flap/flaperon at {flap:g}°/{flaperon:g}°.')
+        if illustrative_rotor_flow and rotor_flow_provider is None:
+            assumptions.append('Legacy rotor-flow fixture explicitly assumes H = Y = 0 N per rotor.')
+        if illustrative_rotor_flow and nasa:
+            assumptions.append('The legacy wing model uses the full NASA wing-pylon reference area (181 ft²) '
+                               'for planar freestream forces, with the wake footprint omitted.')
+            flap, flaperon = polar.flap_pair
+            assumptions.append(f'Wing lookup holds flap/flaperon at {flap:g}°/{flaperon:g}°.')
     start_audit['phase2_assumptions'] = ' '.join(assumptions)
     start_audit['selected_ct_application'] = ('Phase 1 model. Phase 2 uses held thrust for the illustrative planar demonstration.'
                                                if demonstration else 'Phase 1 model. Held values are retained as diagnostics.')
     start_blocker = ''
     supported_handoff = not (fixture or reduced_phase1_loads) and takeoff['motion']['takeoff_status'] == 'AIRBORNE'
-    if not legacy and not supported_handoff:
+    if not legacy and (prescribed or not wants_demo) and not supported_handoff:
         missing_start = [flag for value, flag in (
             (prescribed_start_height_m, '--transition-start-height-m'),
             (prescribed_velocity_mps if prescribed else initial_velocity_mps, '--transition-start-velocity'),
@@ -3325,6 +3394,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                          heading_deg=state.heading_deg, heading_status=start_audit['phase2_start_heading_source'],
                          pitch_attitude_status='USER-PRESCRIBED' if pitch_attitude_deg is not None else 'UNAVAILABLE',
                          body_u_mps=None, body_v_mps=None, body_w_mps=None, body_velocity_status='NOT EVALUATED')
+        if wants_demo and not prescribed:
+            preflight['phase2_force_inputs'] = 'NOT EVALUATED — ' + start_blocker
         if prescribed or initial_velocity_mps is not None:
             preflight.update(phase2_requested_start_forward_mps=vx, phase2_requested_start_right_mps=vy,
                              phase2_requested_start_up_mps=vz)
@@ -3441,6 +3512,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                    net_forward_n=net_forward if demonstration else None, net_up_n=net_up if demonstration else None,
                    planar_subtotal_forward_n=net_forward, planar_subtotal_up_n=net_up,
                    planar_subtotal_status='ILLUSTRATIVE' if demonstration else 'PARTIAL / DIAGNOSTIC ONLY')
+        if demonstration:
+            row['phase2_force_inputs'] = transition_demo_force_inputs(row, nasa=nasa)
         acceleration = planar_force_balance(mass, row['net_forward_n'], row['net_up_n'])
         row.update(acceleration)
         ax, az = acceleration['forward_acceleration_mps2'], acceleration['vertical_acceleration_mps2']
@@ -3464,6 +3537,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                                    if demonstration or legacy else physics_blocker)
             if not legacy and not demonstration:
                 balance_reason = 'Aircraft motion requires complete translational loads. ' + physics_blocker + '.'
+        elif demonstration:
+            row['phase2_force_balance_role'] = 'AVAILABLE FOR DEMONSTRATION'
         row.update(force_balance_status='UNAVAILABLE' if balance_reason else 'CALCULATED',
                    force_balance_reason=balance_reason, first_force_blocker=first_force_blocker)
         if not prescribed and time == 0:
@@ -3599,6 +3674,8 @@ def report_timed_transition(result, audit_path=None, *, verbose=False):
     if not verbose and rows and rows[-1]['aero_reason']:
         reason = reason.replace(rows[-1]['aero_reason'], compact_aero_reason(rows[-1]), 1)
     audit = rows[-1] if rows else result.get('preflight_audit', {})
+    if audit.get('phase2_mode_source'):
+        print(f"Selected mode — {audit['phase2_requested_mode']} | {audit['phase2_mode_source']}")
     if result.get('prescribed') and rows:
         print(f'Phase 2 demonstration — {PRESCRIBED_TRANSITION}')
         print('Prescribed updates — forward, right and up position and both nacelle angles.')
@@ -3610,6 +3687,12 @@ def report_timed_transition(result, audit_path=None, *, verbose=False):
     else:
         print(f"Phase 2 {audit.get('phase2_requested_mode', 'physics request').lower()} — BLOCKED")
         print('Axes advanced by forces — none')
+    if audit.get('phase2_force_inputs'):
+        left = report_cell(audit['phase1_handoff_left_nacelle_deg']) or 'unavailable'
+        right = report_cell(audit['phase1_handoff_right_nacelle_deg']) or 'unavailable'
+        print(f"Phase 1 handoff — {audit['phase1_handoff_status']} | {audit['phase1_handoff_model_status']} | "
+              f"{audit['phase1_handoff_height_agl_m']:.4g} m AGL, {audit['phase1_handoff_up_mps']:.4g} m/s up | "
+              f"Nacelles L/R {left}/{right} deg")
     if rows:
         first = rows[0]
         pitch = first['pitch_attitude_deg']
@@ -3642,6 +3725,10 @@ def report_timed_transition(result, audit_path=None, *, verbose=False):
                     details = ' | '.join(part for part in details.split(' | ') if 'in-plane inputs:' not in part)
                 print(f'{label} — {details}')
         print(f"Phase 2 assumptions — {audit['phase2_assumptions']}")
+        if audit.get('phase2_force_inputs'):
+            print('\nFORCE DEMONSTRATION LOADS' + (' AT LAST EVALUATION' if rows else ''))
+            for entry in audit['phase2_force_inputs'].split(' | '):
+                print('  ' + entry)
     if checkpoints:
         print('\nPHASE 2 CHECKPOINTS')
         print('Start, every 2.5 s, and end, using nearest evaluated timesteps.')
@@ -4655,7 +4742,7 @@ def main(argv=None):
                         help='start nacelle angles in degrees, default Phase 1 nacelle angles')
     transition_mode = parser.add_mutually_exclusive_group()
     transition_mode.add_argument('--transition-strict', action='store_true',
-                                 help='require supported net loads for Phase 2 motion (default without demonstration flags)')
+                                 help='require supported net loads for Phase 2 motion (otherwise prompted if no mode is selected)')
     transition_mode.add_argument('--transition-kinematic', metavar='FORWARD:[RIGHT:]UP',
                                  help='prescribe constant Phase 2 ground-relative velocities in m/s for the full duration')
     transition_mode.add_argument('--transition-force-demo', action='store_true',
@@ -4663,7 +4750,7 @@ def main(argv=None):
     parser.add_argument('--transition-start-velocity', metavar='FORWARD:RIGHT:UP',
                         help='prescribe initial ground-relative velocities in m/s for strict mode or a force demonstration')
     parser.add_argument('--transition-start-height-m', type=float, metavar='METERS',
-                        help='prescribe initial Phase 2 height above ground; required when a supported Phase 1 start is unavailable')
+                        help='prescribe initial height above ground; force demo can inherit an airborne Phase 1 fixture')
     parser.add_argument('--trim-benchmark', action='store_true',
                         help='compare the standalone TR-1195-1 p. A-31 trim point')
     wing_model = parser.add_mutually_exclusive_group()
@@ -4717,14 +4804,10 @@ def main(argv=None):
                           '--illustrative-rotor-flow' if args.illustrative_rotor_flow else None)
     if args.transition_strict and legacy_demo_option:
         parser.error(f'{legacy_demo_option} requires illustrative mode')
-    force_demonstration = args.transition_kinematic is None and bool(args.transition_force_demo or legacy_demo_option)
-    constant_wing = args.illustrative_transition or (
-        args.transition_force_demo and args.transition_polar is None and not args.illustrative_rotor_flow)
     mode_option = ('--transition-kinematic' if args.transition_kinematic is not None else
                    '--transition-force-demo' if args.transition_force_demo else
                    '--transition-strict' if args.transition_strict else legacy_demo_option)
-    cli_audit.update(phase2_mode_status='USER-PRESCRIBED' if mode_option else 'DEFAULTED',
-                     phase2_mode_source=mode_option or 'TMPE CLI default (strict physics)')
+    force_demonstration = args.transition_kinematic is None and bool(args.transition_force_demo or legacy_demo_option)
     try:
         prescribed_velocity = initial_velocity = initial_rates = None
         prescribed_start_angles = None
@@ -4772,6 +4855,8 @@ def main(argv=None):
             parser.error(f'{label} must be finite')
     if args.polar_source and args.transition_polar is None:
         parser.error('--polar-source requires --transition-polar')
+    constant_wing = args.illustrative_transition or (
+        args.transition_force_demo and args.transition_polar is None and not args.illustrative_rotor_flow)
     if args.transition_flaps and (args.transition_polar or constant_wing):
         parser.error('--transition-flaps applies only to the NASA wing-pylon lookup')
     if args.illustrative_rotor_flow and (args.transition_polar or args.illustrative_transition):
@@ -4782,18 +4867,22 @@ def main(argv=None):
             polar = TransitionPolar.load(args.transition_polar, args.polar_source)
         except (OSError, ValueError, csv.Error) as exc:
             parser.error(f'Invalid transition polar: {exc}')
-    elif not constant_wing:
+
+    def load_report_polar():
         flap_setting = args.transition_flaps or '40:25'
         flap_pair = tuple(map(float, flap_setting.split(':')))
         cli_audit.update(transition_flaps_deg=flap_setting,
                          transition_flaps_status='USER-PRESCRIBED' if args.transition_flaps else 'DEFAULTED',
                          transition_flaps_source='--transition-flaps' if args.transition_flaps else 'TMPE CLI flap default')
         try:
-            polar = XV15WingPylonPolar.load(flap_pair)
+            return XV15WingPylonPolar.load(flap_pair)
         except OSError as exc:
             parser.error(f'NASA wing-pylon data unavailable: {exc}')
         except ValueError as exc:
             parser.error(str(exc))
+
+    if mode_option and args.transition_polar is None and not constant_wing:
+        polar = load_report_polar()
     print('TMPE :: XV-15 HELICOPTER TAKEOFF')
     aircraft = Aircraft()
     state = AircraftState()
@@ -4861,6 +4950,22 @@ def main(argv=None):
     phase1_duration, phase2_duration = durations
     result = simulate_takeoff(aircraft, environment, phase1_duration, args.dt,
                               rotor_model=args.rotor_model, ct_override=args.prototype_ct, **collective_options)
+    if mode_option is None:
+        print('\nPhase 2 mode — Yes for strict physics. No for the illustrative force demonstration.')
+        while True:
+            answer = input('Use strict physics for Phase 2? [y/n]: ').strip().lower()
+            if answer in ('y', 'yes', 'n', 'no'):
+                break
+            print('Please answer yes or no.')
+        force_demonstration = answer in ('n', 'no')
+        mode_option = 'Interactive Phase 2 prompt (No)' if force_demonstration else 'Interactive Phase 2 prompt (Yes)'
+        if args.transition_polar is None:
+            if not force_demonstration:
+                polar = load_report_polar()
+            elif args.transition_flaps:
+                parser.error('--transition-flaps applies only to the NASA wing-pylon lookup')
+    cli_audit.update(phase2_mode_status='USER-PRESCRIBED', phase2_mode_source=mode_option)
+
     rotor_input_mode = None
     if isinstance(polar, XV15WingPylonPolar):
         rotor_input_mode = 'illustrative' if args.illustrative_rotor_flow else 'spatial'

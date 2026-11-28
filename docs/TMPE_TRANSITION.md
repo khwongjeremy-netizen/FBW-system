@@ -1,5 +1,9 @@
 # TMPE Phase 2 timed transition
 
+Without an explicit mode flag, the program asks you to choose a Phase 2 mode.
+Answer Yes for strict physics or No for the illustrative planar force demonstration.
+Explicit mode flags skip this question.
+
 Strict Phase 2 accepts an independent initial state in metres AGL and
 heading-level forward/right/up ground velocity in m/s. An unavailable or
 illustrative Phase 1 result requires this explicit state for a strict run.
@@ -37,6 +41,11 @@ calculation. The pitch input enables the projections independently of
 missing installed rotor thrust, in-plane loads, and induced or wake data.
 
 Use `--transition-force-demo` for the optional planar force demonstration.
+The demonstration can inherit altitude, velocity and nacelle angles from
+an airborne Phase 1 result, including the illustrative collective fixture.
+The terminal and audit CSV label the inherited state and distinguish held,
+assumed and unavailable loads. The trajectory is for software testing and
+XV-15 performance remains unvalidated.
 The legacy `--illustrative-transition` flag selects the software-test wing
 coefficients and `--illustrative-rotor-flow` selects the NASA coefficient
 path with explicit `H = Y = 0` per rotor. Any use of those assumptions is
@@ -63,7 +72,8 @@ samples. Those samples leave the timed schedule and state untouched.
 
 ## NASA CR-166536 wing-pylon coefficients
 
-Phase 2 defaults to the freestream wing-pylon model. The source file holds
+Strict and prescribed kinematic modes default to the freestream wing-pylon
+model. The force demonstration defaults to constant wing coefficients. The source file holds
 dimensionless `C_LWP` and `C_DWP` values in separate table columns, each
 with its NASA table, printed page, mast angle, flap/flaperon pair and Mach
 interval or exact Mach. Each column maps `alpha_W` in degrees to the
