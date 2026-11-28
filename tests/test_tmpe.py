@@ -882,8 +882,11 @@ class DefaultCollectiveTests(unittest.TestCase):
                 text, _ = self.run_default(['y', '6', '6'])
             finally:
                 os.chdir(previous)
-        self.assertIn('Phase 2 elapsed: 2 / 2 s', text)
-        self.assertNotIn('collective_illustrative.json', text)
+        self.assertIn('Phase 1 elapsed: 5 / 5 s', text)
+        self.assertIn('Retained state — 9.809 m AGL', text)
+        self.assertIn('Phase 1 trajectory — ILLUSTRATIVE / SOFTWARE FIXTURE', text)
+        self.assertIn('Phase 2 elapsed: 0 / 2 s', text)
+        self.assertIn('Explicit Phase 2 start required', text)
 
 
 class TransitionTests(unittest.TestCase):
@@ -1090,6 +1093,46 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertEqual(first['phase2_motion_mode'], 'NOT ADVANCED')
         self.assertEqual(first['trajectory_status'], 'PHASE 1 RETAINED STATE')
 
+    def test_strict_rejects_fixture_handoff_and_reports_independent_blockers(self):
+        takeoff = tmpe.simulate_takeoff(self.aircraft, self.environment, 5, .1,
+                                        rotor_model='prototype-fixed-ct', ct_override=.02)
+        result = tmpe.simulate_transition(takeoff, self.aircraft, self.environment, self.polar,
+                                          1., .1, (0, 0), force_demonstration=False)
+        self.assertEqual(result['rows'], [])
+        self.assertEqual(result['elapsed_s'], 0)
+        self.assertIn('--transition-start-height-m', result['first_blocker'])
+        self.assertIn('--transition-start-velocity', result['first_blocker'])
+        preflight = result['preflight_audit']
+        self.assertEqual(preflight['phase2_start_acceptance_status'], 'REJECTED')
+        self.assertAlmostEqual(preflight['phase1_handoff_height_agl_m'], 118.1, delta=.1)
+        self.assertIn('SOFTWARE FIXTURE', preflight['phase1_handoff_model_status'])
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            audit_path = Path(folder) / 'strict.csv'
+            tmpe.report_timed_transition(result, audit_path)
+            with (Path(folder) / 'strict_reports' / 'stage2_blockers.csv').open(newline='') as stream:
+                blockers = {row['subsystem']: row for row in csv.DictReader(stream)}
+        self.assertEqual(set(blockers), {label for _, label in tmpe.PHASE2_BLOCKER_GROUPS})
+        self.assertIn('left mast-axis H', blockers['Rotor inflow and H/Y']['missing_inputs'])
+        self.assertIn('inertia tensor', blockers['Moments/inertia']['missing_inputs'])
+
+    def test_strict_audits_explicit_state_without_using_held_thrust_as_operating_t(self):
+        result = self.transition(pitch_attitude_deg=6, initial_velocity_mps=(25, 3, 0),
+                                 prescribed_start_height_m=20, force_demonstration=False)
+        first, = result['rows']
+        self.assertEqual(result['force_advanced_axes'], ())
+        self.assertEqual(result['first_blocker'], 'left mast-axis T')
+        self.assertGreater(first['left_thrust_n'], 0)
+        for side in ('left', 'right'):
+            self.assertIsNone(first[f'{side}_rotor_t_n'])
+            self.assertIsNone(first[f'{side}_in_plane_induced_inflow'])
+            self.assertIsNotNone(first[f'mu_{side}'])
+            self.assertIsNotNone(first[f'{side}_in_plane_lambda_zero'])
+            self.assertIsNotNone(first[f'{side}_wind_azimuth_rad'])
+        for key in ('total_body_fx_n', 'total_body_fy_n', 'total_body_fz_n', 'total_body_roll_moment_nm',
+                    'total_body_pitch_moment_nm', 'total_body_yaw_moment_nm'):
+            self.assertIsNone(first[key])
+            self.assertEqual(first[key + '_status'], 'UNAVAILABLE')
+
     def test_prescribed_phase2_reaches_requested_end_with_unavailable_forces(self):
         takeoff = tmpe.simulate_takeoff(self.aircraft, self.environment, 1, .1, rotor_model='unsupported')
         strict = tmpe.simulate_transition(takeoff, self.aircraft, self.environment, self.polar, 10, .3, (0, 20))
@@ -1140,6 +1183,13 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertEqual(first['body_q_rad_s'], .02)
         self.assertIsNotNone(first['body_rate_coupling_x_mps2'])
         self.assertIsNone(final['body_q_rad_s'])
+        self.assertIsNone(final['mu_left'])
+        self.assertIsNone(final['mu_right'])
+        for row in result['rows']:
+            for side in ('left', 'right'):
+                self.assertIsNotNone(row[f'{side}_cg_external_mu_shaft'])
+                self.assertIsNotNone(row[f'{side}_cg_external_lambda_zero_shaft'])
+                self.assertIsNotNone(row[f'{side}_cg_external_xi_rad'])
         self.assertIsNone(final['total_body_fy_n'])
         self.assertEqual(final['roll_attitude_deg'], 5)
         self.assertEqual(final['roll_attitude_status'], 'USER-PRESCRIBED')
@@ -1363,7 +1413,7 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertEqual(row['mu_left'], 0)
         self.assertAlmostEqual(row['left_in_plane_lambda_zero'], 2 / (omega * 3.81))
 
-    def test_induced_inflow_requires_every_factor_and_audits_convergence(self):
+    def test_induced_inflow_audits_missing_factors_and_unresolved_scan(self):
         state = tmpe.XV15InPlaneState(
             source='Synthetic inflow fixture', tip_loss_factor=.9, ground_effect_factor=.8,
             washout=.25, side_by_side_factor=.05,
@@ -1371,21 +1421,29 @@ class NASAFlowTransitionTests(unittest.TestCase):
         thrust, dn, mu, lambda_zero = 20, 1000, .18, .04
 
         def evaluate(operating_state):
-            derived, audit = {}, dict(in_plane_dn_n=dn)
-            tmpe.resolve_xv15_induced_inflow(operating_state, derived, audit, thrust=thrust, mu=mu,
-                                           lambda_zero=lambda_zero, force_status='CALCULATED')
-            return derived, audit
+            audit = dict(in_plane_dn_n=dn)
+            tmpe.resolve_xv15_induced_inflow(operating_state, audit, thrust=thrust, mu=mu, lambda_zero=lambda_zero)
+            return audit
 
-        derived, audit = evaluate(state)
-        self.assertNotIn('induced_inflow', derived)
+        audit = evaluate(state)
         self.assertIsNone(audit['in_plane_induced_iteration_count'])
         self.assertIn('X_SF', audit['in_plane_tandem_factor_reason'])
 
-        derived, audit = evaluate(tmpe.replace(state, tandem_factor=0))
+        audit = evaluate(tmpe.replace(state, tandem_factor=0))
         self.assertEqual(audit['in_plane_tandem_factor'], 0)
-        self.assertEqual(audit['in_plane_induced_convergence_status'], 'CONVERGED')
-        self.assertGreater(audit['in_plane_induced_iteration_count'], 0)
-        inflow = derived['induced_inflow']
+        self.assertEqual(audit['in_plane_induced_convergence_status'], 'UNAVAILABLE')
+        self.assertIn('Fig. A1-3 p. A-24 scan', audit['in_plane_induced_convergence_reason'])
+        self.assertIsNone(audit['in_plane_induced_iteration_count'])
+
+        measured = evaluate(tmpe.replace(state, induced_inflow=.03))
+        self.assertEqual(measured['in_plane_induced_convergence_status'], 'PROVIDED / NOT ITERATED')
+        inflow, iterations, status, _ = tmpe.calculate_xv15_induced_inflow(
+            thrust_n=thrust, dn_n=dn, mu=mu, lambda_zero=lambda_zero, tip_loss_factor=state.tip_loss_factor,
+            ground_effect_factor=state.ground_effect_factor, washout=state.washout,
+            side_by_side_factor=state.side_by_side_factor, tandem_factor=0,
+        )
+        self.assertEqual(status, 'CONVERGED')
+        self.assertGreater(iterations, 0)
         total = lambda_zero + inflow
         q3 = thrust / (2 * state.tip_loss_factor**2 * dn)
         q5 = .6 * q3**1.5 / (q3 + 8 * mu**2)
@@ -1625,6 +1683,8 @@ class TimedTransitionTests(unittest.TestCase):
             polar_path.write_text('alpha_deg,cl,cd\n-180,0.5,0.25\n180,0.5,0.25\n')
             audit = Path(directory) / 'audit.csv'
             flags = ['--rotor-model', 'prototype-fixed-ct', '--transition-polar', str(polar_path),
+                     '--transition-force-demo', '--transition-start-height-m', '20',
+                     '--transition-start-velocity', '15:0:0',
                      '--transition-audit', str(audit), '--transition-end', '45:90',
                      '--dt', '.01', '--polar-source', 'Pilot notes']
             with patch('builtins.input', side_effect=['', '', '0', '', '', '0', '5', 'inf', '.25']) as prompts:
@@ -1646,12 +1706,13 @@ class TimedTransitionTests(unittest.TestCase):
         self.assertEqual(rows[-1]['aircraft_transition_status'], 'UNAVAILABLE')
         self.assertEqual(len(rows), 26)
         report = output.getvalue()
-        headings = ('RUN SUMMARY', 'INPUTS', 'PHASE 1 — HELICOPTER TAKEOFF',
-                    'PHASE 2 — TIMED TRANSITION', 'FINAL STATE — PHASE 2', 'DATA STATUS AND BLOCKERS')
+        headings = ('RUN SUMMARY', 'PHASE 1 — HELICOPTER TAKEOFF', 'PHASE 2 — TIMED TRANSITION',
+                    'PHASE 2 BLOCKERS BY SUBSYSTEM', 'PHASE 2 CHECKPOINTS', 'CSV OUTPUTS', 'FINAL STATE — PHASE 2')
         positions = [report.index(heading) for heading in headings]
         self.assertEqual(positions, sorted(positions))
-        table = report.split('Checkpoints (nearest evaluated timesteps)\n')[1].split('— in checkpoints')[0]
-        self.assertEqual(len(table.strip().splitlines()), 6)  # Header plus five checkpoints.
+        self.assertIn('forward; vertical', rows[-1]['force_advanced_axes'])
+        self.assertIn('Axial T is held per rotor from Phase 1', rows[-1]['phase2_assumptions'])
+        self.assertIn('Phase 2 assumptions', report)
         self.assertIn('User-provided source metadata: Pilot notes', report)
 
     def test_blocked_transition_reports_retained_phase1_state(self):

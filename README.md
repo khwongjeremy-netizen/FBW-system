@@ -4,7 +4,7 @@ Educational Python project exploring XV-15 vertical takeoff and nacelle transiti
 
 - **Built:** Cited XML aircraft data, vertical force balance, ground support and time integration with supplied forces.
 - **In progress:** Aircraft-specific rotor thrust modeling; takeoff simulation remains blocked by missing data and operating inputs.
-- **Scope:** Vertical takeoff followed by a fixed-heading planar transition, with force-based and prescribed motion modes.
+- **Scope:** Vertical takeoff mechanics, Phase 2 diagnostics for three body forces and three CG moments, a prescribed position/nacelle schedule, and an optional forward/up force demonstration.
 - **Validation:** Tests check software and equations; no validated XV-15 trajectory is claimed.
 - **Long-term goal:** Explore flight dynamics and control.
 ## Usage
@@ -21,7 +21,8 @@ python3 -m unittest discover -s tests -v
 - The five environmental prompts have defaults. Enter separate positive durations for takeoff and transition, or supply both duration flags.
 - Normal output shows run inputs, Phase 1 forces, up to five Phase 2 checkpoints, the final state and data blockers. The Phase 2 audit CSV retains every evaluated timestep.
 - Diagnostics shows XML loading records and force-model blockers. Verbose adds equations and the secondary freestream AoA trace. Flags can be combined.
-- Strict Phase 2 evaluates available rotor and airframe loads and stops when the complete force balance is unavailable. `--transition-kinematic FORWARD:[RIGHT:]UP` takes constant velocities in m/s for a full-duration schedule. Set initial conditions with `--transition-start-height-m`, `--transition-start`, `--transition-pitch-deg`, `--transition-roll-deg`, `--transition-heading-deg` and `--transition-start-rates-deg-s`. `--trim-benchmark` runs the separate GTRS trim comparison. [Phase 2 data and assumptions](docs/PHASE2_DATA_AND_ASSUMPTIONS.md)
+- `--transition-strict` evaluates available rotor and airframe loads and stops when the required loads are incomplete. Supply an independent starting height and velocity with `--transition-start-height-m` and `--transition-start-velocity FORWARD:RIGHT:UP`. The Phase 1 thrust fixtures cannot supply a strict airborne state. [Phase 2 commands](docs/TMPE_TRANSITION.md)
+- `--transition-kinematic FORWARD:[RIGHT:]UP` prescribes constant ground-relative velocities in m/s for the full duration. The nacelle schedule and positions advance. A supplied pitch enables the per-rotor external-flow calculation, and forces remain diagnostic. `--transition-force-demo` selects the separate illustrative forward/up integrator. `--trim-benchmark` runs the isolated GTRS trim comparison. [Phase 2 evidence and assumptions](docs/PHASE2_DATA_AND_ASSUMPTIONS.md)
 
 ## Architecture
 
@@ -55,13 +56,13 @@ flowchart TD
 - The reported 7% OGE hover download is not applied to ground liftoff. Ground effect, wake download and climb/drag loads need applicable models.
 - Ideal hover momentum theory alone cannot establish actual mast power, losses, collective or a thrust law valid through ground liftoff and climb. No ideal estimate is substituted for actual thrust.
 - `LOADED` means parsing succeeded; it does not certify aircraft data. Unknown values remain `None`.
-- The timed transition uses a fixed-heading plane and holds any Phase 1 axial thrust fixed. The NASA airflow path takes a prescribed pitch. See the [transition guide](docs/TMPE_TRANSITION.md) for the coefficient input, force equations and audit.
+- Phase 2 reports body forward/right/down force and CG roll/pitch/yaw moment availability, with per-rotor external flow where attitude and operating inputs are known. The prescribed schedule and optional planar force demonstration use fixed heading. [Transition equations and CSVs](docs/TMPE_TRANSITION.md)
 - Tests verify equations and software behavior, not agreement with XV-15 flight-test thrust or trajectories.
 
 ## References and maintenance
 
-- [Source registry](MY_physics_engine/data(v.2)/sources.xml) preserves original citations.
+- [Source registry](MY_physics_engine/data%28v.2%29/sources.xml) preserves original citations.
 - [NASA TM-81244](https://ntrs.nasa.gov/api/citations/19810001546/downloads/19810001546.pdf), printed p. 4 / PDF p. 6: checked 0° airplane / 90° helicopter nacelle convention; printed p. 2 / PDF p. 4: 13,000 lb design gross weight. Registered as S14.
-- [NotebookLM geometry response](MY_physics_engine/data(v.2)/notebooklm_geometry_recovery_2026-11-10.md): supplied claims remain separately flagged.
+- The supplied geometry claims retain their verification flags. [NotebookLM geometry response](MY_physics_engine/data%28v.2%29/notebooklm_geometry_recovery_2026-11-10.md)
 - [Debugging guide](docs/TMPE_DEBUGGING.md) and [physics/variable reference](docs/TMPE_REFERENCE.md).
 - The quick and detailed word banks remain in the Python script.

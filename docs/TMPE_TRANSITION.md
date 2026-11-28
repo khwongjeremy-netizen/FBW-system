@@ -1,30 +1,46 @@
 # TMPE Phase 2 timed transition
 
-Strict Phase 2 defaults to the last airborne Phase 1 state, with zero initial
-forward and rightward velocities. An explicit positive starting AGL lets Phase 2
-evaluate loads independently of Phase 1 motion. Each stage has its own positive
-duration prompt, with equivalent CLI flags for scripted runs. The shared
-`--dt` defaults to 0.1 seconds. A final step can be shorter.
+Strict Phase 2 accepts an independent initial state in metres AGL and
+heading-level forward/right/up ground velocity in m/s. An unavailable or
+illustrative Phase 1 result requires this explicit state for a strict run.
+Both durations can be supplied by flags. The shared `--dt` defaults to
+0.1 seconds, with a shorter final step as needed. These commands prompt
+for five environmental inputs. Press Enter at each to accept the defaults.
+
+Run a prescribed schedule with 25 m/s forward velocity and a fixed height
+of 20 m AGL. Both nacelles ramp from 75° to 0° in 10 seconds.
 
 ```sh
 python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' \
-  --rotor-model prototype-fixed-ct --duration 5 --transition-duration 2 \
-  --transition-end 45:45 --transition-pitch-deg 0
+  --rotor-model unsupported --duration 5 --transition-duration 10 \
+  --transition-kinematic 25:0:0 --transition-start-height-m 20 \
+  --transition-start 75:75 --transition-end 0:0 --transition-pitch-deg 0
 ```
 
-The example selects the fixed-CT software-test model. The illustrative
-collective fixture also requires explicit opt-in. Left and right nacelles each
-ramp linearly from their Phase 1 angles to the requested final angles (default
-`0:0`). The range 0–90° is a software input range. Enter a wind FROM bearing
-of 0° for a headwind in this north-facing example. The Phase 1 exit velocity
-and wind determine the early Phase 2 flow. `--transition-pitch-deg` holds an
-explicit nose-up-positive pitch for body-axis velocity and AoA. With the
-bundled rotor model the NASA path reports the available flow inputs and stops
-when a required in-plane force `H` or `Y` is unavailable. Add
-`--illustrative-rotor-flow` to assume `H = Y = 0` and exercise the NASA
-wing AoA correction. The lookup still requires the report's table coverage.
-For a software-only run of the older constant-coefficient demonstration, add
-`--illustrative-transition`.
+Run strict diagnostics from the same initial state. With bundled inputs
+TMPE evaluates the available flow and loads at t = 0, lists the missing
+prerequisites and retains the starting state.
+
+```sh
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' \
+  --rotor-model unsupported --duration 5 --transition-duration 10 \
+  --transition-strict --transition-start-height-m 20 --transition-start-velocity 25:0:0 \
+  --transition-start 75:75 --transition-end 0:0 --transition-pitch-deg 0
+```
+
+Left and right nacelles ramp from their separate starting values to the
+requested final angles. Omitted starting angles use the Phase 1 configuration.
+The default final angles are `0:0`. The range 0–90° is a software input range.
+Enter a wind FROM bearing of 0° for a headwind in this north-facing example.
+`--transition-pitch-deg` holds a nose-up-positive pitch for the airflow
+calculation. The pitch input enables the projections independently of
+missing installed rotor thrust, in-plane loads, and induced or wake data.
+
+Use `--transition-force-demo` for the optional planar force demonstration.
+The legacy `--illustrative-transition` flag selects the software-test wing
+coefficients and `--illustrative-rotor-flow` selects the NASA coefficient
+path with explicit `H = Y = 0` per rotor. Any use of those assumptions is
+visible in the reports. The NASA lookup still requires valid table coverage.
 
 For the full-duration prescribed demonstration, supply constant velocities
 with `--transition-kinematic FORWARD:RIGHT:UP` (m/s). The existing two-component
@@ -100,12 +116,16 @@ stall and approximations above stall (pp. 26–27).
 - **Input availability.** The built-in provider uses the 25 ft rotor
   diameter and accepts the design hover setting of 565 RPM from
   `rotor.xml` as the operating speed for both modeled rotors. It uses the
-  1° lateral mast tilt from the XV-15 input deck and the held Phase 1 axial
-  thrust for `T` on each rotor, with the selected Phase 1 calibration status.
-  The bundled rotor models lack the operating inputs for
+  1° lateral mast tilt from the XV-15 input deck. Strict and explicitly
+  prescribed runs require a sourced Phase 2 `T` on each rotor and retain the
+  separate Phase 1 thrust diagnostic. The force demonstration can hold the
+  Phase 1 axial loads with their original calibration status. The bundled
+  rotor models lack the operating inputs for
   [NASA rotor in-plane forces](#nasa-rotor-in-plane-forces). This blocks both
-  `C_RF` values and the wing AoA correction. The strict NASA path uses full
-  ambient relative wind with prescribed pitch and roll, including lateral flow.
+  `C_RF` values and the wing AoA correction. The rotor-flow diagnostic uses
+  full ambient relative wind with prescribed pitch and roll, including lateral
+  flow. It reports the available CG translation projected along each mast
+  axis even when a full hub rate correction is unavailable.
   The built-in input uses explicitly assumed zero body rates unless supplied.
   [NASA CR-166535, Appendix I, p. I-2](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166535_881.pdf)
 - **CG-to-hub geometry.** The `hub_left_*` and `hub_right_*` fields in
@@ -121,8 +141,8 @@ stall and approximations above stall (pp. 26–27).
 - **Illustrative rotor flow.** `--illustrative-rotor-flow` opts into a
   zero in-plane force assumption of `H = Y = 0` on each rotor. The
   correction, lookup, and resulting loads are labeled
-  **ILLUSTRATIVE / UNVALIDATED**. This mode needs prescribed pitch, an
-  airborne Phase 1 handoff and table coverage at each evaluated step.
+  **ILLUSTRATIVE / UNVALIDATED**. Force integration needs prescribed pitch,
+  a demonstration start, axial thrust and table coverage at each evaluated step.
 - **Flaps and Mach.** `--transition-flaps FLAP:FLAPERON` holds one setting
   for the run. The default is `40:25`. The other available settings are
   `0:0`, `20:12.5`, and `75:47` (p. A-133). The lookup matches the flap pair
@@ -143,19 +163,23 @@ body velocity in m/s, body rates in rad/s, lateral mast tilt in degrees,
 and a left and right `XV15RotorOperatingPoint` with RPM and forces in
 newtons. For each rotor, `left_hub_offset_body_m` and
 `right_hub_offset_body_m` accept signed forward/right/down offsets from the
-aircraft CG at the current mast angle. The interface also accepts the
+aircraft CG at the current mast angle. Cite their basis with
+`left_hub_offset_source` and `right_hub_offset_source`. The interface also accepts the
 report's mirrored `LXH, LYH, LZH` lever terms in meters for symmetric
 geometry, or matched CG and right shaft-pivot datums and mast length
 through `XV15RotorHubGeometry`. The hook also accepts previously resolved
 `XV15RotorFlow` values and identifies them as externally supplied in the audit.
+Pass `force_demonstration=False` for explicit strict behavior or `True` for
+the planar demonstration. Omitting the argument preserves legacy Python
+call behavior, including legacy Phase 1 handoff and axial fixture use.
 
 ### NASA rotor in-plane forces
 
 The simplified run holds the `rotor.xml` design hover speed of 565 rpm
 through Phase 2 and labels it `XML-SOURCED / HELD FIXED`. `Omega` is the
 shaft speed in rad/s. Appendix A p. A-16 uses body rates and each rotor's
-mast angle to obtain effective speed `Omega_prime`. The planar fixture
-assumes zero body rates and lateral body velocity. The hub transform on
+mast angle to obtain effective speed `Omega_prime`. An omitted body-rate
+input uses the explicitly assumed fixed-attitude zero rates. The hub transform on
 pp. A-18–A-19 applies the left and right signs in their local frames. With
 nonzero rates, the hub velocity also requires a sourced CG-to-hub offset.
 [NASA CR-166536, Appendix A](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=166)
@@ -200,7 +224,7 @@ A legible p. A-30 scan is needed to identify the coefficient multiplying
 `lambda * (3/2 * a_bar1 - p_hat)`. A provider can supply `H` and `Y`
 independently with provenance. `--illustrative-rotor-flow` explicitly
 assumes both are zero. The resultant `C_RF` requires `T`, `H`, `Y`, density,
-radius, and shaft RPM (p. A-38). Thrust-dependent calculations from
+radius, and effective rotor speed (p. A-38). Thrust-dependent calculations from
 illustrative or assumed thrust carry an illustrative, unvalidated status.
 [NASA CR-166536, pp. A-30–A-31, A-38](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=166)
 
@@ -215,7 +239,7 @@ over values derived from raw inputs.
 | Blade-pitch constants `CSn` and `CCn` | Supply the required operating constants or `root_collective_rad` and each sourced `twist_terms_n0` through `twist_terms_n3` tuple as `(TW1n, TW2n, TW3n, TW4n)`. Root collective uses the report's datum. The CLI pilot collective has no verified root-collective mapping. |
 | Profile drag factor `Cdf` | Supply `profile_drag_factor` or all three `blade_drag_delta*` values and `cdmax`, `cdalph`, `cdlim`, `cdmach`, and `cdfact`. The p. A-22 calculation also uses `M_TIP`, blade count, and `alpha_r = 7 * (T / DN) / (sigma * a_R)`. |
 | Operating coning angle | Supply `coning_rad` or `blade_flapping_inertia_kg_m2` and `coning_hub_spring_nm_per_rad` for the coning spring `K_HUB`. The p. A-22 equation uses the configuration precone, per-rotor thrust, blade count, radius, and effective `Omega_prime`. A provider can supply `precone_rad` in place of the 2.5° XML precone. The report's `TW34` is 34.525° and is recorded in radians. |
-| Induced inflow `lambda_i` | Supply `induced_inflow` or all five Fig. A1-3 factors `tip_loss_factor` (`B`), `ground_effect_factor` (`G`), `washout` (`WASHOUT`), `side_by_side_factor` (`X_SS`), and `tandem_factor` (`X_SF`). With `T`, `DN`, `mu`, and `lambda_0` available, the p. A-24 inner iteration uses held thrust and records its iteration count and convergence status. Total inflow is `lambda_0 + lambda_i`. Supply the operating `inflow_distribution` (`K`) separately for H/Y. |
+| Induced inflow `lambda_i` | Supply sourced `induced_inflow` at the operating point. The held-thrust estimate remains gated pending a legible Fig. A1-3 on p. A-24 to confirm the `Q5` denominator grouping and convergence tolerance. Its missing inputs are still audited, including `T`, `DN`, `mu`, `lambda_0`, `B`, `G`, `WASHOUT`, `X_SS` and `X_SF`. Total inflow is `lambda_0 + lambda_i`. Operating `inflow_distribution` (`K`) is a separate H/Y input. |
 | Wind-mast flapping `a_bar1`, `b_bar1` | Supply both current angles in `longitudinal_flap_rad` and `lateral_flap_rad`, or provide `flapping_c_matrix` (N m s/rad) and `flapping_a_matrix` (N m/rad) as four row-major entries each, `flapping_forcing_nm` as the matched-control `(B1, B2)` pair, `flapping_prior_rad`, and a positive `flapping_step_s`. TMPE applies a backward Euler step with the supplied terms held fixed for that step. Supply the local cyclic angles in `lateral_cyclic_mast_rad` and `longitudinal_cyclic_mast_rad` for the force formulas. |
 
 The XV-15 companion input decks list candidate twist stations, lift and
@@ -288,18 +312,23 @@ velocity_next = velocity + a dt
 At each step, the legacy constant or user-polar fixture uses the original
 planar projection of the retained Phase 1 thrust. The NASA illustrative
 rotor-flow option instead uses the mast force transform with its explicit
-in-plane assumptions. The planar integrator applies constant acceleration
-over each step and stops at first ground contact. The body-axis diagnostics
-include available component loads and CG moment terms, and the wide audit
-marks complete aircraft totals unavailable wherever coverage is incomplete.
+in-plane assumptions. The user polar and NASA demonstrator resolve lift and
+drag through the indicated flight-path projection. The constant-coefficient
+fixture uses `wing_forward = −D` and `wing_up = L` directly. The planar
+integrator applies constant acceleration over each step and stops at first
+ground contact. The body-axis diagnostics include available component loads
+and CG moment terms. The wide audit marks complete aircraft totals unavailable
+wherever coverage is incomplete.
 
 ## Audit
 
 The default terminal report shows stage times, transition checkpoints, rotor
-and wing status, model limits, and CSV paths. It highlights the main blockers
-when a stage cannot advance. Use `--verbose` for the longer report and force
+and wing status, model limits, and CSV paths. It identifies the first missing
+prerequisite and reports the remaining blockers by subsystem. It also reports
+the availability of body forward, right and down forces and operating-CG
+roll, pitch and yaw moments. Use `--verbose` for the longer report and force
 equations, or `--diagnostics` for XML sources and input diagnostics. A blocked
-request retains its Phase 1 handoff or its explicit Phase 2 initial state.
+request preserves the original Phase 1 result and any selected Phase 2 start.
 
 The full audit uses a unique `output/stage2_audit_*.csv` in the working
 directory. Use `--transition-audit` to provide a new file path. The audit
@@ -308,7 +337,7 @@ sources, and missing-input reasons. It includes the body-axis and mast-axis
 details behind the NASA rotor-flow lookup and records the selected TMPE rotor
 coefficient and the CR-177436 hover estimate as separate fields.
 
-Three companion files use fixed names inside a sibling `<audit_stem>_reports/`
+Companion files use fixed names inside a sibling `<audit_stem>_reports/`
 directory. Checkpoints match the console at the start, every 2.5 s, and the
 end, sampled from the nearest evaluated timesteps.
 If the audit path cannot be opened, TMPE attempts to save the companions in a
@@ -316,23 +345,30 @@ separate `stage2_reports_*` directory.
 
 - `stage2_checkpoints.csv` records one row per checkpoint with state, nacelle
   angles, rotor thrust, wing loads, net forces, and checkpoint status.
-- `stage2_rotors.csv` records one row per rotor per timestep with RPM,
-  selected mast-axis `T`, `H`, and `Y`, advance ratio, `C_RF`, source, and
-  status. The held Phase 1 axial thrust has its own column.
+- `stage2_rotors.csv` records one row per rotor per timestep with RPM, external
+  flow, full hub quantities where available, induced inflow, mast-axis `T`,
+  `H`, and `Y`, body forces, CG arm moments, and their source and status.
+  Phase 1 axial thrust has its own column.
 - `stage2_aero.csv` records one row per timestep with airflow, coefficient
   and wake coverage, wing-pylon and other airframe load diagnostics, and
   body-axis balance blockers.
+- `stage2_blockers.csv` records the earliest blocker and the remaining limits by
+  subsystem, with one row per applicable category at each evaluation. It
+  also covers a blocked handoff before any timestep evaluation.
 
 Units appear in column names where applicable. Empty numeric cells indicate
 unavailable quantities, with status and reasons alongside. A blocked Phase 1
-handoff produces a preflight-only audit record with the blocker and available
-inputs, and the companion files contain headers only.
+handoff produces a preflight-only row in the wide, checkpoint and aero
+reports, along with the listed subsystem blockers. The rotor CSV has no
+timestep rows when the preflight gate blocks evaluation.
 
 ## Primary-source review
 
-All coefficient paths hold Phase 1 thrust and label their trajectories
-as illustrative in the console and CSV. Flight validation requires independent
-measured XV-15 transition data.
+The optional force demonstration can hold Phase 1 thrust and displays its
+illustrative status in the console and CSV. The bundled strict and prescribed
+paths leave operating Phase 2 loads blank where source-backed data are
+unavailable. Flight validation requires independent measured XV-15 transition
+data.
 
 | Report and locator | Applicable data | Why no runtime values were imported |
 | --- | --- | --- |
