@@ -1,4 +1,15 @@
-# TMPE Phase 2 timed transition
+# TMPE nacelle conversion and Phase 2 flight
+
+After Phase 1, the prescribed nacelle conversion ramps the left and right
+angles to their targets over 12 seconds by default. Use `--conversion-duration`
+to change that time. The conversion carries the Phase 1 ending position and
+velocity through unchanged and evaluates only the nacelle angles.
+
+Phase 2 starts at `t = 0` after conversion reaches both targets. It uses the
+Phase 1 ending position and velocity unless the flight mode requires or
+receives an explicit start. The nacelles hold their targets during flight.
+`--transition-duration` sets the requested forward-flight time. Press Enter
+at the forward-flight duration prompt to accept 10 seconds.
 
 Without an explicit mode flag, the program asks you to choose a Phase 2 mode.
 Answer Yes for strict physics or No for the illustrative planar force demonstration.
@@ -7,27 +18,28 @@ Explicit mode flags skip this question.
 Strict Phase 2 accepts an independent initial state in metres AGL and
 heading-level forward/right/up ground velocity in m/s. An unavailable or
 illustrative Phase 1 result requires this explicit state for a strict run.
-Both durations can be supplied by flags. The shared `--dt` defaults to
+Use `--duration` for the Phase 1 takeoff time. The shared `--dt` defaults to
 0.1 seconds, with a shorter final step as needed. These commands prompt
 for five environmental inputs. Press Enter at each to accept the defaults.
 
-Run a prescribed schedule with 25 m/s forward velocity and a fixed height
-of 20 m AGL. Both nacelles ramp from 75° to 0° in 10 seconds.
+Run a 12-second prescribed conversion from 75° to 0°, followed by 10 seconds
+of prescribed flight at 25 m/s forward and a fixed height of 20 m AGL.
 
 ```sh
 python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' \
-  --rotor-model unsupported --duration 5 --transition-duration 10 \
+  --rotor-model unsupported --duration 5 --conversion-duration 12 --transition-duration 10 \
   --transition-kinematic 25:0:0 --transition-start-height-m 20 \
   --transition-start 75:75 --transition-end 0:0 --transition-pitch-deg 0
 ```
 
 Run strict diagnostics from the same initial state. With bundled inputs
-TMPE evaluates the available flow and loads at t = 0, lists the missing
-prerequisites and retains the starting state.
+TMPE completes the prescribed conversion, evaluates the available flow and
+loads at Phase 2 `t = 0`, lists the missing prerequisites and retains the
+starting flight state.
 
 ```sh
 python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' \
-  --rotor-model unsupported --duration 5 --transition-duration 10 \
+  --rotor-model unsupported --duration 5 --conversion-duration 12 --transition-duration 10 \
   --transition-strict --transition-start-height-m 20 --transition-start-velocity 25:0:0 \
   --transition-start 75:75 --transition-end 0:0 --transition-pitch-deg 0
 ```
@@ -41,11 +53,11 @@ calculation. The pitch input enables the projections independently of
 missing installed rotor thrust, in-plane loads, and induced or wake data.
 
 Use `--transition-force-demo` for the optional planar force demonstration.
-The demonstration can inherit altitude, velocity and nacelle angles from
-an airborne Phase 1 result, including the illustrative collective fixture.
-The terminal and audit CSV label the inherited state and distinguish held,
-assumed and unavailable loads. The trajectory is for software testing and
-XV-15 performance remains unvalidated.
+The demonstration can inherit altitude and velocity from an airborne Phase 1
+result, including the illustrative collective fixture. The terminal and audit
+CSV label the inherited state and distinguish held, assumed and unavailable
+loads. The trajectory is for software testing and XV-15 performance remains
+unvalidated.
 The legacy `--illustrative-transition` flag selects the software-test wing
 coefficients and `--illustrative-rotor-flow` selects the NASA coefficient
 path with explicit `H = Y = 0` per rotor. Any use of those assumptions is
@@ -60,15 +72,16 @@ angles in degrees. In a force-based request, `--transition-start-velocity
 FORWARD:RIGHT:UP` supplies initial velocities. `--transition-pitch-deg`,
 `--transition-roll-deg`, and `--transition-heading-deg` prescribe fixed attitude
 and heading. `--transition-start-rates-deg-s P:Q:R` applies body rates to the
-first load evaluation. The linear nacelle schedule and clock advance to the requested
-endpoint. Available forces remain diagnostic and missing fields stay blank.
+first load evaluation. The prescribed velocity updates position during Phase 2
+with the nacelles fixed at their targets. Available forces remain diagnostic
+and missing fields stay blank.
 `--trim-benchmark` runs the separate TR-1195-1 A-31 comparison. See the
 [data and assumptions ledger](PHASE2_DATA_AND_ASSUMPTIONS.md) for examples,
 normalizations and the outstanding evidence.
 
-The separate
-`--nacelle-schedule 90:90 45:45 0:0` option still prints untimed geometric
-samples. Those samples leave the timed schedule and state untouched.
+Use `--nacelle-schedule 90:90 45:45 0:0` to print additional untimed geometric
+samples. Python callers can opt into the two-stage timing with
+`simulate_transition(..., conversion_duration_s=12)`.
 
 ## NASA CR-166536 wing-pylon coefficients
 
@@ -332,24 +345,31 @@ wherever coverage is incomplete.
 
 ## Audit
 
-The default terminal report shows stage times, transition checkpoints, rotor
-and wing status, model limits, and CSV paths. It identifies the first missing
-prerequisite and reports the remaining blockers by subsystem. It also reports
+The default terminal report shows stage times, conversion and flight
+checkpoints, rotor and wing status, model limits, and CSV paths. The
+conversion table shows elapsed conversion time and both nacelle angles at
+the start, near 2.5-second intervals on the shared timestep, and at the end.
+The report identifies the first missing prerequisite and reports the
+remaining blockers by subsystem. It also reports
 the availability of body forward, right and down forces and operating-CG
 roll, pitch and yaw moments. Use `--verbose` for the longer report and force
-equations, or `--diagnostics` for XML sources and input diagnostics. A blocked
-request preserves the original Phase 1 result and any selected Phase 2 start.
+equations, or `--diagnostics` for XML sources and input diagnostics. Conversion
+completion is reported even when missing inputs block Phase 2 motion.
 
 The full audit uses a unique `output/stage2_audit_*.csv` in the working
 directory. Use `--transition-audit` to provide a new file path. The audit
 keeps every evaluation and its motion, loads, model assumptions, individual
-sources, and missing-input reasons. It includes the body-axis and mast-axis
-details behind the NASA rotor-flow lookup and records the selected TMPE rotor
-coefficient and the CR-177436 hover estimate as separate fields.
+sources, and missing-input reasons. The existing audit and checkpoint CSVs
+also record conversion status, duration and the held-state assumption.
+`phase2_time_s` counts from the flight start. `simulation_time_s` includes the
+elapsed Phase 1 time and completed conversion time. The audit includes the
+body-axis and mast-axis details behind the NASA rotor-flow lookup and records
+the selected TMPE rotor coefficient and the CR-177436 hover estimate as
+separate fields.
 
 Companion files use fixed names inside a sibling `<audit_stem>_reports/`
-directory. Checkpoints match the console at the start, every 2.5 s, and the
-end, sampled from the nearest evaluated timesteps.
+directory. Phase 2 checkpoints match the console at the start, every 2.5 s,
+and the end, sampled from the nearest evaluated timesteps.
 If the audit path cannot be opened, TMPE attempts to save the companions in a
 separate `stage2_reports_*` directory.
 

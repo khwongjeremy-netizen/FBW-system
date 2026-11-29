@@ -4,7 +4,7 @@ Educational Python project exploring XV-15 vertical takeoff and nacelle transiti
 
 - **Built:** Cited XML aircraft data, vertical force balance, ground support and time integration with supplied forces.
 - **In progress:** Aircraft-specific rotor thrust modeling; takeoff simulation remains blocked by missing data and operating inputs.
-- **Scope:** Vertical takeoff mechanics, Phase 2 diagnostics for three body forces and three CG moments, a prescribed position/nacelle schedule, and an optional forward/up force demonstration.
+- **Scope:** Vertical takeoff mechanics, a prescribed nacelle conversion, Phase 2 diagnostics for three body forces and three CG moments, and optional prescribed or illustrative motion.
 - **Validation:** Tests check software and equations; no validated XV-15 trajectory is claimed.
 - **Long-term goal:** Explore flight dynamics and control.
 ## Usage
@@ -13,17 +13,17 @@ Educational Python project exploring XV-15 vertical takeoff and nacelle transiti
 python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py'
 python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --diagnostics
 python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --verbose
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --duration 5 --transition-duration 2 --dt 0.1
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --duration 5 --conversion-duration 12 --transition-duration 10 --dt 0.1
 python3 -m unittest discover -s tests -v
 ```
 
 - Python 3 standard library only; no dependencies to install.
-- The five environmental prompts have defaults. Enter separate positive durations for takeoff and transition, or supply both duration flags.
-- Normal output shows run inputs, Phase 1 forces, up to five Phase 2 checkpoints, the final state and data blockers. The Phase 2 audit CSV retains every evaluated timestep.
+- The five environmental prompts have defaults. Set the Phase 1 takeoff time at the prompt or with `--duration`. The nacelles then ramp to their targets over 12 seconds by default. Set `--conversion-duration` to change this time. Phase 2 starts at conversion completion and runs for up to 10 seconds by default. Change its duration at the forward-flight prompt or with `--transition-duration`.
+- During the prescribed conversion, TMPE holds the Phase 1 ending position and velocity and calculates only the nacelle angles. Normal output shows conversion completion and angle checkpoints even if Phase 2 is blocked. The Phase 2 audit CSV retains every evaluated flight timestep and records the conversion summary.
 - Diagnostics shows XML loading records and force-model blockers. Verbose adds equations and the secondary freestream AoA trace. Flags can be combined.
 - Without a Phase 2 mode flag, answer Yes for strict physics or No for the illustrative force demonstration. The demonstration can inherit an airborne Phase 1 software fixture, with its assumptions labeled in the terminal and audit CSV.
 - `--transition-strict` evaluates available rotor and airframe loads and stops when the required loads are incomplete. Supply an independent starting height and velocity with `--transition-start-height-m` and `--transition-start-velocity FORWARD:RIGHT:UP`. The Phase 1 thrust fixtures cannot supply a strict airborne state. [Phase 2 commands](docs/TMPE_TRANSITION.md)
-- `--transition-kinematic FORWARD:[RIGHT:]UP` prescribes constant ground-relative velocities in m/s for the full duration. The nacelle schedule and positions advance. A supplied pitch enables the per-rotor external-flow calculation, and forces remain diagnostic. `--transition-force-demo` selects the separate illustrative forward/up integrator. `--trim-benchmark` runs the isolated GTRS trim comparison. [Phase 2 evidence and assumptions](docs/PHASE2_DATA_AND_ASSUMPTIONS.md)
+- `--transition-kinematic FORWARD:[RIGHT:]UP` prescribes constant ground-relative velocities in m/s for post-conversion flight, with nacelles held at the targets. A supplied pitch enables the per-rotor external-flow calculation, and forces remain diagnostic. `--transition-force-demo` selects the illustrative forward/up integrator. `--trim-benchmark` runs the isolated GTRS trim comparison. [Phase 2 evidence and assumptions](docs/PHASE2_DATA_AND_ASSUMPTIONS.md)
 
 ## Architecture
 
@@ -57,7 +57,7 @@ flowchart TD
 - The reported 7% OGE hover download is not applied to ground liftoff. Ground effect, wake download and climb/drag loads need applicable models.
 - Ideal hover momentum theory alone cannot establish actual mast power, losses, collective or a thrust law valid through ground liftoff and climb. No ideal estimate is substituted for actual thrust.
 - `LOADED` means parsing succeeded; it does not certify aircraft data. Unknown values remain `None`.
-- Phase 2 reports body forward/right/down force and CG roll/pitch/yaw moment availability, with per-rotor external flow where attitude and operating inputs are known. The prescribed schedule and optional planar force demonstration use fixed heading. [Transition equations and CSVs](docs/TMPE_TRANSITION.md)
+- Phase 2 reports body forward/right/down force and CG roll/pitch/yaw moment availability, with per-rotor external flow where attitude and operating inputs are known. The prescribed flight and optional planar force demonstration use fixed heading. [Transition equations and CSVs](docs/TMPE_TRANSITION.md)
 - Tests verify equations and software behavior, not agreement with XV-15 flight-test thrust or trajectories.
 
 ## References and maintenance

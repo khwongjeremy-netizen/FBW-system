@@ -2946,6 +2946,11 @@ def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=No
 
 
 PRESCRIBED_TRANSITION = 'PRESCRIBED KINEMATIC / ILLUSTRATIVE / UNVALIDATED'
+DEFAULT_CONVERSION_DURATION_S = 12.0
+DEFAULT_FORWARD_FLIGHT_DURATION_S = 10.0
+CONVERSION_STATE_ASSUMPTION = (
+    'The angle schedule holds the Phase 1 ending position and velocity fixed, with no force or motion calculation.'
+)
 LONGITUDINAL_3DOF_BLOCKER = 'Total pitching moment about the operating CG and matched pitch inertia through conversion are unavailable.'
 PHASE2_BODY_AXES = ('forward', 'right', 'down')
 PHASE2_MOMENT_AXES = ('roll', 'pitch', 'yaw')
@@ -3212,11 +3217,49 @@ def transition_demo_force_inputs(row, *, nasa):
     return ' | '.join(entries)
 
 
+def nacelle_angles_at_time(start_angles, end_angles, time, duration_s):
+    if time == duration_s:
+        return end_angles
+    fraction = time / duration_s
+    return tuple(None if start is None else start + fraction * (end - start)
+                 for start, end in zip(start_angles, end_angles))
+
+
+def checkpoint_targets(duration_s):
+    return (2.5 * step for step in range(1, math.ceil(duration_s / 2.5)))
+
+
+def prescribe_nacelle_conversion(handoff, start_angles, end_angles, duration_s, timestep_s):
+    """Sample the angle schedule and carry the original position and velocity through it."""
+    conversion = dict(requested_s=duration_s, elapsed_s=0.0, status='BLOCKED', reason='',
+                      checkpoints=[])
+    try:
+        for angle in start_angles:
+            validate_transition_angle(angle)
+    except ValueError:
+        conversion['reason'] = 'Nacelle conversion requires valid left and right starting angles (--transition-start)'
+        return handoff, conversion
+
+    times = {0.0, duration_s}
+    for target in checkpoint_targets(duration_s):
+        # The prescribed ramp can be sampled directly at the nearest timestep.
+        before = target - target % timestep_s
+        after = min(before + timestep_s, duration_s)
+        times.add(min((before, after), key=lambda time: abs(time - target)))
+    for time in sorted(times):
+        left, right = nacelle_angles_at_time(start_angles, end_angles, time, duration_s)
+        conversion['checkpoints'].append(dict(conversion_time_s=time, left_nacelle_deg=left, right_nacelle_deg=right))
+    conversion.update(elapsed_s=duration_s, status='COMPLETED')
+    return replace(handoff, elapsed_s=handoff.elapsed_s + duration_s,
+                   left_nacelle_angle_deg=end_angles[0], right_nacelle_angle_deg=end_angles[1]), conversion
+
+
 def simulate_transition(takeoff, aircraft, environment, polar, duration_s, timestep_s, end_angles, *,
                         pitch_attitude_deg=None, rotor_flow_provider=None, illustrative_rotor_flow=False,
                         heading_deg=None, prescribed_velocity_mps=None, prescribed_start_height_m=None,
                         prescribed_start_angles_deg=None, initial_velocity_mps=None,
-                        roll_attitude_deg=None, initial_body_rates_rad_s=None, force_demonstration=None):
+                        roll_attitude_deg=None, initial_body_rates_rad_s=None, force_demonstration=None,
+                        conversion_duration_s=None):
     """Integrate available forces or evaluate an explicit constant-velocity schedule.
 
     A rotor_flow_provider(state, environment) may supply XV15RotorInputs or
@@ -3224,8 +3267,14 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     The two-component kinematic form continues to accept forward/up. Pass
     force_demonstration=False for strict physics or True for the planar
     fixture. None preserves the legacy programmatic fixture selection.
+    With conversion_duration_s, prescribe the angle change before the flight
+    clock starts and hold the targets in flight. Omit it for the legacy ramp
+    during the flight segment.
     """
-    for label, value in (('Phase 2 duration', duration_s), ('Timestep', timestep_s)):
+    durations = [('Phase 2 duration', duration_s), ('Timestep', timestep_s)]
+    if conversion_duration_s is not None:
+        durations.append(('Nacelle conversion duration', conversion_duration_s))
+    for label, value in durations:
         require_finite(label, value, 0)
         if value == 0:
             raise ValueError(f'{label} must be positive')
@@ -3248,19 +3297,28 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     left_start, right_start = ((handoff.left_nacelle_angle_deg, handoff.right_nacelle_angle_deg)
                                if prescribed_start_angles_deg is None else
                                tuple(map(validate_transition_angle, prescribed_start_angles_deg)))
+    retained_handoff, conversion = handoff, None
+    if conversion_duration_s is not None:
+        retained_handoff, conversion = prescribe_nacelle_conversion(
+            handoff, (left_start, right_start), (left_end, right_end), conversion_duration_s, timestep_s)
     nasa = isinstance(polar, XV15WingPylonPolar)
     legacy = force_demonstration is None
     wants_demo = (not nasa or illustrative_rotor_flow) if legacy else force_demonstration
     demonstration = wants_demo and not prescribed and not (vy or roll_attitude_deg or any(rates))
     spatial_flow = (not legacy or prescribed or nasa and not illustrative_rotor_flow or
                     roll_attitude_deg is not None or vy != 0 or initial_body_rates_rad_s is not None)
-    state = replace(handoff, pitch_attitude_deg=pitch_attitude_deg, roll_attitude_deg=roll_attitude_deg,
+    flight_angles = ((left_start, right_start) if conversion is None else
+                     (retained_handoff.left_nacelle_angle_deg, retained_handoff.right_nacelle_angle_deg))
+    state = replace(retained_handoff, pitch_attitude_deg=pitch_attitude_deg, roll_attitude_deg=roll_attitude_deg,
                     heading_deg=0.0 if heading_deg is None else heading_deg, height_agl_m=height,
                     forward_velocity_mps=vx, lateral_velocity_mps=vy, vertical_velocity_mps=vz,
-                    left_nacelle_angle_deg=left_start, right_nacelle_angle_deg=right_start,
+                    left_nacelle_angle_deg=flight_angles[0], right_nacelle_angle_deg=flight_angles[1],
                     body_rates_rad_s=rates, spatial_flow=spatial_flow)
     origin = state
-    trajectory_source = ('Explicit constant forward/right/up velocity and linear nacelle schedule' if prescribed else
+    kinematic_source = 'Explicit constant forward/right/up velocity'
+    if conversion is None:
+        kinematic_source += ' and linear nacelle schedule'
+    trajectory_source = (kinematic_source if prescribed else
                          'TMPE planar force demonstration' if demonstration else 'Strict aircraft load audit')
     trajectory_status = (PRESCRIBED_TRANSITION if prescribed else
                          'ILLUSTRATIVE / SOFTWARE-TEST ONLY' if demonstration else 'NOT ADVANCED')
@@ -3272,7 +3330,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
         takeoff[side].get('source_status') or takeoff[side].get('calibration_status')) for side in ('left', 'right'))
     reduced_phase1_loads = takeoff.get('excluded_loads') is not None
     retains_handoff = all(value is None for value in (
-        prescribed_start_height_m, initial_velocity_mps, prescribed_velocity_mps, prescribed_start_angles_deg))
+        prescribed_start_height_m, initial_velocity_mps, prescribed_velocity_mps))
+    retains_handoff = retains_handoff and (conversion is not None or prescribed_start_angles_deg is None)
     retained_start = 'PHASE 1 RETAINED STATE' if retains_handoff else 'PHASE 2 INITIAL STATE RETAINED'
     result['retained_start'] = retained_start
     handoff_model_status = ('ILLUSTRATIVE / SOFTWARE FIXTURE' if fixture else
@@ -3299,8 +3358,22 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                        longitudinal_3dof_status='UNAVAILABLE', longitudinal_3dof_reason=LONGITUDINAL_3DOF_BLOCKER)
     rpm = rotor_input_number(aircraft.hover_rotor_rpm, positive=True)
     assumptions = ['Wind and density are uniform and held constant.',
-                   f'XML design gross mass is held constant. Gravity is {G} m/s² down in the level frame.',
-                   'Left and right nacelles follow a prescribed linear angle schedule.']
+                   f'XML design gross mass is held constant. Gravity is {G} m/s² down in the level frame.']
+    if conversion is None:
+        assumptions.append('Left and right nacelles follow a prescribed linear angle schedule.')
+    else:
+        result['conversion'] = conversion
+        start_audit.update(
+            conversion_duration_s=conversion_duration_s, conversion_elapsed_s=conversion['elapsed_s'],
+            conversion_status=conversion['status'], conversion_reason=conversion['reason'],
+            conversion_state_assumption=CONVERSION_STATE_ASSUMPTION,
+            conversion_left_start_deg=left_start, conversion_right_start_deg=right_start,
+            conversion_left_target_deg=left_end, conversion_right_target_deg=right_end,
+            phase2_requested_duration_s=duration_s,
+            phase2_start_nacelle_source=('PRESCRIBED CONVERSION TARGET' if conversion['status'] == 'COMPLETED'
+                                         else 'UNAVAILABLE'),
+        )
+        assumptions.append('Phase 2 starts after conversion and holds both nacelles at their targets.')
     if rpm is not None:
         assumptions.append(f'XML design-hover speed is held at {rpm:g} rpm per rotor.')
     if heading_deg is None:
@@ -3354,9 +3427,9 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     start_audit['phase2_assumptions'] = ' '.join(assumptions)
     start_audit['selected_ct_application'] = ('Phase 1 model. Phase 2 uses held thrust for the illustrative planar demonstration.'
                                                if demonstration else 'Phase 1 model. Held values are retained as diagnostics.')
-    start_blocker = ''
+    start_blocker = conversion['reason'] if conversion is not None else ''
     supported_handoff = not (fixture or reduced_phase1_loads) and takeoff['motion']['takeoff_status'] == 'AIRBORNE'
-    if not legacy and (prescribed or not wants_demo) and not supported_handoff:
+    if not start_blocker and not legacy and (prescribed or not wants_demo) and not supported_handoff:
         missing_start = [flag for value, flag in (
             (prescribed_start_height_m, '--transition-start-height-m'),
             (prescribed_velocity_mps if prescribed else initial_velocity_mps, '--transition-start-velocity'),
@@ -3376,12 +3449,12 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
         start_blocker = 'Planar force demonstration requires zero initial right velocity, roll and body rates'
     start_audit['phase2_start_acceptance_status'] = 'REJECTED' if start_blocker else 'ACCEPTED'
     if start_blocker:
-        result.update(final_state=handoff, retained_start='PHASE 1 RETAINED STATE')
+        result.update(final_state=retained_handoff, retained_start='PHASE 1 RETAINED STATE')
         result['first_blocker'] = start_blocker
         result['reason'] = result['reason'] or (
             f"Phase 1 ended {takeoff['motion']['takeoff_status']}. {start_blocker}." if not supported_handoff else start_blocker)
         preflight = dict(coefficient_audit | start_audit, **transition_environment_audit(environment),
-                         audit_record='PREFLIGHT ONLY', phase2_time_s=None, simulation_time_s=state.elapsed_s,
+                         audit_record='PREFLIGHT ONLY', phase2_time_s=None, simulation_time_s=retained_handoff.elapsed_s,
                          first_force_blocker=result['first_blocker'],
                          phase2_motion_mode='NOT ADVANCED', trajectory_status=result['retained_start'], force_advanced_axes='',
                          phase2_force_balance_role='UNAVAILABLE FOR MOTION',
@@ -3394,6 +3467,15 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                          heading_deg=state.heading_deg, heading_status=start_audit['phase2_start_heading_source'],
                          pitch_attitude_status='USER-PRESCRIBED' if pitch_attitude_deg is not None else 'UNAVAILABLE',
                          body_u_mps=None, body_v_mps=None, body_w_mps=None, body_velocity_status='NOT EVALUATED')
+        if conversion is not None:
+            preflight.update(left_nacelle_deg=retained_handoff.left_nacelle_angle_deg,
+                             right_nacelle_deg=retained_handoff.right_nacelle_angle_deg,
+                             height_agl_m=retained_handoff.height_agl_m,
+                             forward_distance_m=retained_handoff.forward_distance_m,
+                             lateral_distance_m=retained_handoff.lateral_distance_m,
+                             forward_velocity_mps=retained_handoff.forward_velocity_mps,
+                             lateral_velocity_mps=retained_handoff.lateral_velocity_mps,
+                             vertical_velocity_mps=retained_handoff.vertical_velocity_mps)
         if wants_demo and not prescribed:
             preflight['phase2_force_inputs'] = 'NOT EVALUATED — ' + start_blocker
         if prescribed or initial_velocity_mps is not None:
@@ -3430,20 +3512,16 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
             raise ValueError('Prescribed trajectory must end at a finite height at or above ground')
         if not all(math.isfinite(value * duration_s) for value in (vx, vy)):
             raise ValueError('Prescribed trajectory must end at a finite horizontal position')
-    starts = (state.left_nacelle_angle_deg, state.right_nacelle_angle_deg)
+    angles = flight_angles
     mass = takeoff['takeoff_mass_kg']
     following_rates = (None, None, None) if any(rates) else rates
     time = 0.0
     step = 0
     landed = False
     while True:
-        if time == duration_s:
-            angles = (left_end, right_end)
-        else:
-            fraction = time / duration_s
-            angles = tuple(None if start is None else start + fraction * (end - start)
-                           for start, end in zip(starts, (left_end, right_end)))
-        state = replace(state, left_nacelle_angle_deg=angles[0], right_nacelle_angle_deg=angles[1])
+        if conversion is None:
+            angles = nacelle_angles_at_time(flight_angles, (left_end, right_end), time, duration_s)
+            state = replace(state, left_nacelle_angle_deg=angles[0], right_nacelle_angle_deg=angles[1])
         row = dict(coefficient_audit | start_audit, audit_record='PHASE 2 EVALUATION',
                    phase2_time_s=time, simulation_time_s=state.elapsed_s, height_agl_m=state.height_agl_m,
                    forward_distance_m=state.forward_distance_m, forward_velocity_mps=state.forward_velocity_mps,
@@ -3597,9 +3675,11 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     return result
 
 
-def report_transition_equations(simplified=False, nasa=False, prescribed=False):
+def report_transition_equations(simplified=False, nasa=False, prescribed=False, *, staged_conversion=False):
     print('Heading-level velocities point forward, right and up. Body axes point forward, right and down.')
-    print('Nacelles ramp independently from their initial angles, with 0 deg forward and 90 deg up.')
+    print('Nacelles ramp independently from their starting angles, with 0 deg forward and 90 deg up.')
+    if staged_conversion:
+        print('Phase 2 starts at the conversion targets and holds those angles.')
     print('Held Phase 1 thrust is a separate diagnostic and can drive the opt-in planar fixture.')
     print('Body airflow rotates V_ground - V_wind by prescribed attitude.')
     if simplified:
@@ -3644,9 +3724,8 @@ def transition_checkpoints(rows):
     if not rows:
         return []
     last_time = rows[-1]['phase2_time_s']
-    targets = [2.5 * step for step in range(1, math.ceil(last_time / 2.5))]
     indices = [0, *(min(range(len(rows)), key=lambda i: abs(rows[i]['phase2_time_s'] - target))
-                    for target in targets), len(rows) - 1]
+                    for target in checkpoint_targets(last_time)), len(rows) - 1]
     return [rows[i] for i in sorted(set(indices))]
 
 
@@ -3665,8 +3744,27 @@ def compact_aero_reason(row):
     return 'NASA-corrected wing AoA unavailable. Missing or invalid ' + details.split(', ', 1)[0]
 
 
+def report_nacelle_conversion(conversion):
+    print('\nNACELLE CONVERSION — PRESCRIBED SCHEDULE')
+    print(f"Conversion elapsed: {conversion['elapsed_s']:.6g} / {conversion['requested_s']:.6g} s | {conversion['status']}")
+    print(CONVERSION_STATE_ASSUMPTION)
+    if conversion['reason']:
+        print(f"Blocker — {conversion['reason']}")
+    else:
+        print('Conversion checkpoints at the start, near every 2.5 s on the timestep grid, and at the end.')
+        columns = (('Elapsed (s)', 'conversion_time_s'), ('Nac L (deg)', 'left_nacelle_deg'),
+                   ('Nac R (deg)', 'right_nacelle_deg'))
+        print_report_table([label for label, _ in columns],
+                           [tuple(report_cell(row[key]) for _, key in columns) for row in conversion['checkpoints']])
+
+
 def report_timed_transition(result, audit_path=None, *, verbose=False):
-    print('\nPHASE 2 — TIMED TRANSITION')
+    conversion = result.get('conversion')
+    if conversion is None:
+        print('\nPHASE 2 — TIMED TRANSITION')
+    else:
+        report_nacelle_conversion(conversion)
+        print('\nPHASE 2 — FORWARD FLIGHT')
     rows = result['rows']
     checkpoints = transition_checkpoints(rows)
     print(f"Phase 2 elapsed: {result['elapsed_s']:.6g} / {result['requested_s']:.6g} s")
@@ -3678,7 +3776,10 @@ def report_timed_transition(result, audit_path=None, *, verbose=False):
         print(f"Selected mode — {audit['phase2_requested_mode']} | {audit['phase2_mode_source']}")
     if result.get('prescribed') and rows:
         print(f'Phase 2 demonstration — {PRESCRIBED_TRANSITION}')
-        print('Prescribed updates — forward, right and up position and both nacelle angles.')
+        if conversion is None:
+            print('Prescribed updates — forward, right and up position and both nacelle angles.')
+        else:
+            print('Prescribed updates — forward, right and up position with nacelles held at their targets.')
         print('Velocity and supplied attitude are held. Forces are diagnostic only. No rotational state advances.')
     elif result['force_advanced_axes']:
         print(f'Phase 2 force-based — ILLUSTRATIVE / {status}')
@@ -4117,6 +4218,13 @@ def report_transition_csvs(result, checkpoints, audit_path):
         'longitudinal_3dof_status', 'six_dof_status', 'aircraft_transition_status',
         *(f'blocker_{group}' for group, _ in PHASE2_BLOCKER_GROUPS),
     )
+    if 'conversion' in result:
+        checkpoint_fields += (
+            'conversion_status', 'conversion_duration_s', 'conversion_elapsed_s', 'conversion_reason',
+            'conversion_left_start_deg', 'conversion_right_start_deg',
+            'conversion_left_target_deg', 'conversion_right_target_deg',
+            'conversion_state_assumption', 'phase2_requested_duration_s',
+        )
     companion_rows = []
     for row in rows:
         aero_reason = compact_aero_reason(row)
@@ -4553,7 +4661,8 @@ def report_takeoff_diagnostics(result, verbose=False):
 def report_run_summary(transition, takeoff, end_angles):
     row = transition['rows'][0] if transition['rows'] else transition['preflight_audit']
     print('\nRUN SUMMARY')
-    print('XV-15 helicopter-mode vertical takeoff and timed nacelle transition. Flight validation — UNVALIDATED.')
+    print('XV-15 helicopter-mode vertical takeoff, prescribed nacelle conversion and forward flight. '
+          'Flight validation — UNVALIDATED.')
     print(f"Rotor model — {takeoff['rotor_model']} ({row['rotor_model_status']})")
     if takeoff['rotor_model'] == 'prototype-fixed-ct':
         print(PROTOTYPE_LABEL)
@@ -4675,7 +4784,7 @@ def report_status_summary(takeoff, transition, polar):
 
 
 def report_run_inputs(aircraft, environment, takeoff, phase1_s, phase2_s, dt, end_angles, pitch_attitude_deg=None,
-                      *, rotor_input_mode='spatial'):
+                      *, rotor_input_mode='spatial', conversion_duration_s=None):
     model = takeoff['rotor_model']
     illustrative = any('ILLUSTRATIVE' in (takeoff[side].get('source_status') or
                                           takeoff[side].get('calibration_status') or '')
@@ -4688,7 +4797,9 @@ def report_run_inputs(aircraft, environment, takeoff, phase1_s, phase2_s, dt, en
         print('Run type: ILLUSTRATIVE — MATHEMATICAL TEST ONLY; experimental validation: NOT VALIDATED')
     else:
         print('Run type: educational aircraft model; experimental validation: NOT VALIDATED')
-    print(f'Requested duration: Phase 1 {phase1_s:g} s | Phase 2 {phase2_s:g} s | timestep {dt:g} s')
+    conversion_duration = '' if conversion_duration_s is None else f'Conversion {conversion_duration_s:g} s | '
+    phase2_label = 'Phase 2' if conversion_duration_s is None else 'Phase 2 forward flight'
+    print(f'Requested duration: Phase 1 {phase1_s:g} s | {conversion_duration}{phase2_label} {phase2_s:g} s | timestep {dt:g} s')
     if rotor_input_mode is not None:
         mode = ('ILLUSTRATIVE / UNVALIDATED with H = Y = 0 assumed'
                 if rotor_input_mode == 'illustrative' else 'body-axis ambient wind with per-rotor H and Y required for C_RF')
@@ -4705,7 +4816,8 @@ def report_run_inputs(aircraft, environment, takeoff, phase1_s, phase2_s, dt, en
     print(f'Wing area / incidence (XML): {format_quantity(aircraft.wing_area_m2, "m²")} / '
           f'{format_quantity(aircraft.wing_incidence_deg, "°")}')
     print(f'Phase 1 nacelle direction: {format_quantity(aircraft.nacelle_angle_deg, "°")} each (0° forward, 90° up; not blade pitch)')
-    print(f'Phase 2 nacelle targets (left/right): {end_angles[0]:g}° / {end_angles[1]:g}° (linear ramps)')
+    target_stage = 'Phase 2' if conversion_duration_s is None else 'Conversion'
+    print(f'{target_stage} nacelle targets (left/right): {end_angles[0]:g}° / {end_angles[1]:g}° (linear ramps)')
     if pitch_attitude_deg is not None:
         print(f'Phase 2 pitch attitude: {pitch_attitude_deg:g}° (user-prescribed for airflow, nose-up positive)')
     elif rotor_input_mode is not None:
@@ -4729,7 +4841,10 @@ def main(argv=None):
                         help='show detailed checkpoints, model inputs, assumptions, equations and secondary AoA trace')
     parser.add_argument('--diagnostics', action='store_true', help='show XML sources and takeoff blockers')
     parser.add_argument('--duration', '--phase1-duration', type=float, help='Phase 1 duration in seconds')
-    parser.add_argument('--transition-duration', type=float, help='Phase 2 duration in seconds')
+    parser.add_argument('--conversion-duration', type=float, default=DEFAULT_CONVERSION_DURATION_S,
+                        help=f'prescribed nacelle conversion duration in seconds (default {DEFAULT_CONVERSION_DURATION_S:g})')
+    parser.add_argument('--transition-duration', type=float,
+                        help=f'Phase 2 forward-flight duration after conversion in seconds (default {DEFAULT_FORWARD_FLIGHT_DURATION_S:g})')
     parser.add_argument('--transition-pitch-deg', type=float, metavar='DEG',
                         help='nose-up-positive pitch for Phase 2 body-axis airflow and NASA wing AoA')
     parser.add_argument('--transition-roll-deg', type=float, help='prescribed right-wing-down Phase 2 roll')
@@ -4737,14 +4852,14 @@ def main(argv=None):
     parser.add_argument('--transition-start-rates-deg-s', metavar='P:Q:R',
                         help='initial body rates in degrees per second for the first load evaluation')
     parser.add_argument('--transition-end', metavar='LEFT:RIGHT',
-                        help='ending nacelle angles in degrees, default 0:0')
+                        help='nacelle conversion targets in degrees, held during Phase 2 (default 0:0)')
     parser.add_argument('--transition-start', metavar='LEFT:RIGHT',
-                        help='start nacelle angles in degrees, default Phase 1 nacelle angles')
+                        help='starting conversion angles in degrees (default Phase 1 ending angles)')
     transition_mode = parser.add_mutually_exclusive_group()
     transition_mode.add_argument('--transition-strict', action='store_true',
                                  help='require supported net loads for Phase 2 motion (otherwise prompted if no mode is selected)')
     transition_mode.add_argument('--transition-kinematic', metavar='FORWARD:[RIGHT:]UP',
-                                 help='prescribe constant Phase 2 ground-relative velocities in m/s for the full duration')
+                                 help='prescribe constant ground-relative velocities in m/s during Phase 2 forward flight')
     transition_mode.add_argument('--transition-force-demo', action='store_true',
                                  help='opt into the illustrative forward/up integrator with assumed loads')
     parser.add_argument('--transition-start-velocity', metavar='FORWARD:RIGHT:UP',
@@ -4844,7 +4959,8 @@ def main(argv=None):
             parser.error('--prototype-ct requires --rotor-model prototype-fixed-ct')
         if not math.isfinite(args.prototype_ct) or args.prototype_ct < 0:
             parser.error('--prototype-ct must be finite and nonnegative')
-    for flag, value in (('--duration', args.duration), ('--transition-duration', args.transition_duration),
+    for flag, value in (('--duration', args.duration), ('--conversion-duration', args.conversion_duration),
+                        ('--transition-duration', args.transition_duration),
                         ('--dt', args.dt)):
         if value is not None and (not math.isfinite(value) or value <= 0):
             parser.error(f'{flag} must be finite and positive')
@@ -4941,9 +5057,12 @@ def main(argv=None):
         collective_options = dict(collective_deg=pitches, ct_model=model,
                                   allow_illustrative=args.allow_illustrative_collective)
     durations = []
-    for stage, duration in (('Phase 1 takeoff', args.duration), ('Phase 2 transition', args.transition_duration)):
+    for stage, duration, default in (
+        ('Phase 1 takeoff', args.duration, None),
+        ('Phase 2 forward-flight', args.transition_duration, DEFAULT_FORWARD_FLIGHT_DURATION_S),
+    ):
         while duration is None or duration <= 0:
-            duration = ask_float(f'{stage} duration (s)', minimum=0)
+            duration = ask_float(f'{stage} duration (s)', default=default, minimum=0)
             if duration is None or duration == 0:
                 print('Enter a positive duration.')
         durations.append(duration)
@@ -4979,7 +5098,8 @@ def main(argv=None):
                                          prescribed_start_height_m=args.transition_start_height_m,
                                          prescribed_start_angles_deg=prescribed_start_angles,
                                          initial_velocity_mps=initial_velocity, initial_body_rates_rad_s=initial_rates,
-                                         force_demonstration=force_demonstration)
+                                         force_demonstration=force_demonstration,
+                                         conversion_duration_s=args.conversion_duration)
     except ValueError as exc:
         parser.error(str(exc))
     audit_rows = transition['rows'] or [transition['preflight_audit']]
@@ -4994,14 +5114,15 @@ def main(argv=None):
         report_transition(sample_nacelle_transition(result, angle_pairs))
     if args.verbose:
         report_run_inputs(aircraft, environment, result, phase1_duration, phase2_duration, args.dt, end_angles,
-                          pitch_attitude_deg=args.transition_pitch_deg, rotor_input_mode=rotor_input_mode)
+                          pitch_attitude_deg=args.transition_pitch_deg, rotor_input_mode=rotor_input_mode,
+                          conversion_duration_s=args.conversion_duration)
         report_takeoff(result)
         report_xv15_calculations(aircraft, result)
         report_data_status(result, transition, aircraft, polar)
         report_inputs_and_assumptions(transition)
         print('\nTRANSITION EQUATIONS')
         report_transition_equations(simplified=polar is None, nasa=isinstance(polar, XV15WingPylonPolar),
-                                    prescribed=transition['prescribed'])
+                                    prescribed=transition['prescribed'], staged_conversion=True)
     if args.ideal_rated_hover:
         report_rated_ideal_hover(aircraft, environment)
     if args.diagnostics or args.verbose:
