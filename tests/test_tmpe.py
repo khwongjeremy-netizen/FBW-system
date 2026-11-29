@@ -667,7 +667,7 @@ class GroundStartTests(unittest.TestCase):
         self.assertIn('helicopter-mode vertical takeoff', text)
         self.assertIn('on the ground, stationary, level, facing north', text)
         self.assertIn('Start 0.1809 m AGL', text)
-        self.assertIn('Phase 2 force-based — ILLUSTRATIVE / GROUND CONTACT', text)
+        self.assertIn('Phase 2 — ILLUSTRATIVE / STOPPED AT GROUND CONTACT', text)
         self.assertIn('Ground elevation (MSL): 500.00 m', text)
         self.assertIn('Prescribed ground velocity NED: (0.00, 0.00, 0.00) m/s', text)
         self.assertIn('TAKEOFF STATUS         : AIRBORNE', text)
@@ -859,9 +859,12 @@ class DefaultCollectiveTests(unittest.TestCase):
         self.assertIn('finite number', text)
         self.assertIn('outside provisional-software bounds', text)
         self.assertIn('Interactive Phase 2 prompt (No)', text)
-        self.assertIn('Phase 2 force-based — ILLUSTRATIVE / CALCULATED', text)
-        self.assertIn('Phase 2 elapsed: 0.5 / 0.5 s', text)
-        self.assertIn('Phase 1 handoff — AIRBORNE | ILLUSTRATIVE / SOFTWARE FIXTURE', text)
+        self.assertIn('Phase 2 — ILLUSTRATIVE / COMPLETED', text)
+        self.assertIn('Forward-flight elapsed — 0.5 / 0.5 s', text)
+        self.assertIn('Axes advanced — forward and vertical (up)', text)
+        self.assertRegex(text, r'(?im)^Force model — .*wing')
+        self.assertNotIn('STRICT-MODE GATE', text)
+        self.assertNotIn('Phase 1 handoff — AIRBORNE | ILLUSTRATIVE / SOFTWARE FIXTURE', text)
         first, *_, final = rows
         self.assertEqual(first['phase2_mode_source'], 'Interactive Phase 2 prompt (No)')
         self.assertEqual(first['phase2_start_height_source'], 'PHASE 1 RETAINED STATE')
@@ -880,11 +883,11 @@ class DefaultCollectiveTests(unittest.TestCase):
         for load in ('Left rotor T — HELD', 'Left rotor H — UNAVAILABLE', 'Wing lift — ILLUSTRATIVE',
                      'Weight — CALCULATED from ASSUMED', 'Complete fuselage loads — UNAVAILABLE'):
             self.assertIn(load, final['phase2_force_inputs'])
-            self.assertIn(load, text)
+            self.assertNotIn(load, text)
         for assumption in ('CT_reference = 0.009', 'k_theta_per_deg = 0.001', 'theta_reference_deg = 4',
                            'Wing download, ground effect, rotor interference', 'constant CL = 0.50, CD = 0.08'):
             self.assertIn(assumption, final['phase2_assumptions'])
-            self.assertIn(assumption, text)
+        self.assertNotIn('Phase 2 assumptions', text)
         self.assertEqual(final['trajectory_status'], 'ILLUSTRATIVE / SOFTWARE-TEST ONLY')
         self.assertEqual(final['aircraft_transition_status'], 'UNAVAILABLE')
 
@@ -898,6 +901,8 @@ class DefaultCollectiveTests(unittest.TestCase):
             self.assertIn('TAKEOFF STATUS         : UNAVAILABLE', text)
             self.assertIn('takeoff not simulated', text)
             self.assertNotIn('CT = 0.0102', text)
+            self.assertIn('Phase 2 — ILLUSTRATIVE / BLOCKED', text)
+            self.assertNotIn('STRICT-MODE GATE', text)
             row, = rows
             self.assertEqual(row['phase2_motion_mode'], 'NOT ADVANCED')
 
@@ -915,13 +920,19 @@ class DefaultCollectiveTests(unittest.TestCase):
         self.assertIn('Phase 1 elapsed: 5 / 5 s', text)
         self.assertIn('Retained state — 9.809 m AGL', text)
         self.assertIn('Phase 1 trajectory — ILLUSTRATIVE / SOFTWARE FIXTURE', text)
-        self.assertIn('Phase 2 elapsed: 0 / 2 s', text)
+        self.assertIn('Phase 2 — STRICT / BLOCKED', text)
+        self.assertIn('Forward-flight elapsed — 0 / 2 s', text)
         self.assertIn('Explicit Phase 2 start required', text)
         row, = rows
         self.assertEqual(row['phase2_mode_source'], 'Interactive Phase 2 prompt (Yes)')
         self.assertEqual(row['phase2_requested_mode'], 'STRICT PHYSICS')
         self.assertEqual(row['phase2_motion_mode'], 'NOT ADVANCED')
         self.assertEqual(row['phase2_start_acceptance_status'], 'REJECTED')
+        self.assertIn('Axes advanced — none', text)
+        _, gate = text.split('STRICT-MODE GATE\n', 1)
+        gate, _ = gate.split('\n\n', 1)
+        reason, = gate.splitlines()
+        self.assertIn(row['first_force_blocker'], reason)
 
 
 class TransitionTests(unittest.TestCase):
@@ -1496,7 +1507,7 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertEqual(row['mu_left'], 0)
         self.assertAlmostEqual(row['left_in_plane_lambda_zero'], 2 / (omega * 3.81))
 
-    def test_induced_inflow_audits_missing_factors_and_unresolved_scan(self):
+    def test_induced_inflow_audits_missing_factors_and_accepts_sourced_inflow(self):
         state = tmpe.XV15InPlaneState(
             source='Synthetic inflow fixture', tip_loss_factor=.9, ground_effect_factor=.8,
             washout=.25, side_by_side_factor=.05,
@@ -1511,11 +1522,13 @@ class NASAFlowTransitionTests(unittest.TestCase):
         audit = evaluate(state)
         self.assertIsNone(audit['in_plane_induced_iteration_count'])
         self.assertIn('X_SF', audit['in_plane_tandem_factor_reason'])
+        self.assertIn('Missing or invalid: X_SF', audit['in_plane_induced_convergence_reason'])
 
         audit = evaluate(tmpe.replace(state, tandem_factor=0))
         self.assertEqual(audit['in_plane_tandem_factor'], 0)
         self.assertEqual(audit['in_plane_induced_convergence_status'], 'UNAVAILABLE')
-        self.assertIn('Fig. A1-3 p. A-24 scan', audit['in_plane_induced_convergence_reason'])
+        self.assertEqual(audit['in_plane_induced_convergence_reason'],
+                         'Supply a sourced operating λ_i. Fig. A1-3 iteration is disabled.')
         self.assertIsNone(audit['in_plane_induced_iteration_count'])
 
         measured = evaluate(tmpe.replace(state, induced_inflow=.03))
@@ -1607,6 +1620,7 @@ class NASAFlowTransitionTests(unittest.TestCase):
             self.assertEqual(row[f'{side}_rotor_t_n'], 123)
             self.assertIsNone(row[f'c_rf_{side}'])
             self.assertIn('A-30', row[f'{side}_rotor_h_bar_n_reason'])
+            self.assertIn('C₁R/L', row[f'{side}_rotor_h_bar_n_reason'])
 
         supplied = tmpe.replace(point, h_n=0, in_plane_force_source='Synthetic supplied H fixture')
         aligned = tmpe.replace(inputs, body_velocity_mps=(4, 0, -2), left=supplied, right=supplied)
@@ -1778,8 +1792,13 @@ class TimedTransitionTests(unittest.TestCase):
             self.assertEqual(prompts.call_count, 9)
             with audit.open(newline='') as stream:
                 rows = list(csv.DictReader(stream))
+            report_files = {file.relative_to(directory).as_posix() for file in Path(directory).rglob('*.csv')}
+            self.assertEqual(report_files, {'audit.csv', 'polar.csv', 'audit_reports/stage2_checkpoints.csv',
+                                           'audit_reports/stage2_blockers.csv', 'audit_reports/stage2_rotors.csv',
+                                           'audit_reports/stage2_aero.csv'})
         self.assertIn('Phase 1 elapsed: 5 / 5 s', output.getvalue())
-        self.assertIn('Phase 2 elapsed: 0.25 / 0.25 s', output.getvalue())
+        self.assertIn('Forward-flight elapsed — 0.25 / 0.25 s', output.getvalue())
+        self.assertIn('Conversion elapsed — 3.17 / 3.17 s (COMPLETED)', output.getvalue())
         self.assertEqual({(float(row['left_nacelle_deg']), float(row['right_nacelle_deg'])) for row in rows},
                          {(45, 90)})
         self.assertEqual(float(rows[0]['phase2_time_s']), 0)
@@ -1796,15 +1815,27 @@ class TimedTransitionTests(unittest.TestCase):
         self.assertEqual(rows[-1]['aircraft_transition_status'], 'UNAVAILABLE')
         self.assertEqual(len(rows), 26)
         report = output.getvalue()
-        headings = ('RUN SUMMARY', 'PHASE 1 — HELICOPTER TAKEOFF', 'NACELLE CONVERSION — PRESCRIBED SCHEDULE',
-                    'PHASE 2 — FORWARD FLIGHT',
-                    'PHASE 2 BLOCKERS BY SUBSYSTEM', 'PHASE 2 CHECKPOINTS', 'CSV OUTPUTS', 'FINAL STATE — PHASE 2')
+        headings = ('RUN SUMMARY', 'PHASE 1 — HELICOPTER TAKEOFF', 'PHASE 2 — FORWARD FLIGHT', 'RUN STATUS',
+                    'WHAT ADVANCED', 'PHYSICS DATA STILL MISSING', 'PHASE 2 CHECKPOINTS',
+                    'CSV OUTPUTS', 'FINAL STATE — PHASE 2')
         positions = [report.index(heading) for heading in headings]
         self.assertEqual(positions, sorted(positions))
         self.assertIn('forward; vertical', rows[-1]['force_advanced_axes'])
         self.assertIn('Axial T is held per rotor from Phase 1', rows[-1]['phase2_assumptions'])
-        self.assertIn('Phase 2 assumptions', report)
+        self.assertNotIn('Phase 2 assumptions', report)
         self.assertIn('User-provided source metadata: Pilot notes', report)
+        missing = report.split('PHYSICS DATA STILL MISSING\n', 1)[1].split('PHASE 2 CHECKPOINTS', 1)[0]
+        items = []
+        for line in missing.splitlines():
+            if line.strip() and line.strip()[0].isdigit():
+                self.assertRegex(line, r'^\s*\d+\. \S')
+                fields = line.strip().split(' ', 1)[1].split(' — ')
+                self.assertEqual(len(fields), 4, line)
+                self.assertTrue(all(fields), line)
+                self.assertNotIn(' | ', line)
+                items.append(fields[0])
+        self.assertGreaterEqual(len(items), 6)
+        self.assertEqual(len(items), len(set(items)))
 
     def test_cli_kinematic_advances_prescribed_schedule_with_missing_forces(self):
         output = io.StringIO()
@@ -1818,7 +1849,11 @@ class TimedTransitionTests(unittest.TestCase):
             with audit.open(newline='') as stream:
                 final = list(csv.DictReader(stream))[-1]
         self.assertEqual(prompts.call_count, 5)
-        self.assertIn('Phase 2 elapsed: 0.25 / 0.25 s', output.getvalue())
+        report = output.getvalue()
+        self.assertIn('Phase 2 — PRESCRIBED / COMPLETED', report)
+        self.assertIn('Forward-flight elapsed — 0.25 / 0.25 s', report)
+        self.assertIn('Axes advanced — forward, right and up (position)', report)
+        self.assertNotIn('STRICT-MODE GATE', report)
         self.assertEqual(final['phase2_mode_source'], '--transition-kinematic')
         self.assertEqual(final['phase2_motion_mode'], 'PRESCRIBED KINEMATIC')
         self.assertEqual(final['phase2_force_balance_role'], 'DIAGNOSTIC ONLY')
@@ -1868,7 +1903,7 @@ class TimedTransitionTests(unittest.TestCase):
             audit = Path(directory) / 'audit.csv'
             with patch('builtins.input', side_effect=[''] * 5 + ['5', '']) as prompts:
                 with contextlib.redirect_stdout(output):
-                    tmpe.main(['--rotor-model', 'prototype-fixed-ct', '--prototype-ct', '.009',
+                    tmpe.main(['--verbose', '--rotor-model', 'prototype-fixed-ct', '--prototype-ct', '.009',
                                '--transition-strict', '--transition-audit', str(audit)])
             with audit.open(newline='') as stream:
                 preflight, = csv.DictReader(stream)
@@ -1878,13 +1913,13 @@ class TimedTransitionTests(unittest.TestCase):
         self.assertEqual(prompts.call_count, 7)
         self.assertIn('Phase 2 forward-flight duration (s)', prompts.call_args_list[-1].args[0])
         self.assertIn('NACELLE CONVERSION — PRESCRIBED SCHEDULE', report)
-        self.assertIn('Conversion elapsed: 12 / 12 s | COMPLETED', report)
+        self.assertIn('Conversion elapsed — 12 / 12 s (COMPLETED)', report)
         self.assertRegex(report, r'(?m)^ *0 +90 +90$')
         self.assertRegex(report, r'(?m)^ *12 +0 +0$')
-        self.assertIn('Phase 2 elapsed: 0 / 10 s', report)
+        self.assertIn('Forward-flight elapsed — 0 / 10 s', report)
         self.assertIn('FINAL STATE — PHASE 1 (RETAINED STATE)', report)
         self.assertNotIn('FINAL STATE — PHASE 2', report)
-        self.assertIn('Phase 1 ended GROUNDED', report)
+        self.assertIn('TAKEOFF STATUS         : GROUNDED', report)
         self.assertNotIn('ILLUSTRATIVE time history', report)
         self.assertEqual(preflight['conversion_status'], 'COMPLETED')
         self.assertEqual(float(preflight['conversion_duration_s']), 12)

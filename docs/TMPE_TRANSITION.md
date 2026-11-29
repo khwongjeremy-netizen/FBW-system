@@ -243,8 +243,9 @@ Each rotated force requires only the intermediate terms with nonzero
 rotation coefficients. For example, an exact `xi = 0` permits `Y` from
 `Y_bar` even with `H_bar` unavailable. TMPE records a supplied
 `h_lambda_coefficient` as an unverified candidate and keeps `H_bar` blank.
-A legible p. A-30 scan is needed to identify the coefficient multiplying
-`lambda * (3/2 * a_bar1 - p_hat)`. A provider can supply `H` and `Y`
+The supplied p. A-30 scan prints `C₁R/L` for the coefficient multiplying
+`lambda * (3/2 * a_bar1 - p_hat)`. Its definition and operating values need a source.
+A provider can supply `H` and `Y`
 independently with provenance. `--illustrative-rotor-flow` explicitly
 assumes both are zero. The resultant `C_RF` requires `T`, `H`, `Y`, density,
 radius, and effective rotor speed (p. A-38). Thrust-dependent calculations from
@@ -262,7 +263,7 @@ over values derived from raw inputs.
 | Blade-pitch constants `CSn` and `CCn` | Supply the required operating constants or `root_collective_rad` and each sourced `twist_terms_n0` through `twist_terms_n3` tuple as `(TW1n, TW2n, TW3n, TW4n)`. Root collective uses the report's datum. The CLI pilot collective has no verified root-collective mapping. |
 | Profile drag factor `Cdf` | Supply `profile_drag_factor` or all three `blade_drag_delta*` values and `cdmax`, `cdalph`, `cdlim`, `cdmach`, and `cdfact`. The p. A-22 calculation also uses `M_TIP`, blade count, and `alpha_r = 7 * (T / DN) / (sigma * a_R)`. |
 | Operating coning angle | Supply `coning_rad` or `blade_flapping_inertia_kg_m2` and `coning_hub_spring_nm_per_rad` for the coning spring `K_HUB`. The p. A-22 equation uses the configuration precone, per-rotor thrust, blade count, radius, and effective `Omega_prime`. A provider can supply `precone_rad` in place of the 2.5° XML precone. The report's `TW34` is 34.525° and is recorded in radians. |
-| Induced inflow `lambda_i` | Supply sourced `induced_inflow` at the operating point. The held-thrust estimate remains gated pending a legible Fig. A1-3 on p. A-24 to confirm the `Q5` denominator grouping and convergence tolerance. Its missing inputs are still audited, including `T`, `DN`, `mu`, `lambda_0`, `B`, `G`, `WASHOUT`, `X_SS` and `X_SF`. Total inflow is `lambda_0 + lambda_i`. Operating `inflow_distribution` (`K`) is a separate H/Y input. |
+| Induced inflow `lambda_i` | Supply sourced `induced_inflow` at the operating point. The supplied Fig. A1-3 scan on p. A-24 confirms the `Q5` denominator grouping and convergence tolerance. Phase 2 keeps iteration disabled and audits the missing inputs among `T`, `DN`, `mu`, `lambda_0`, `B`, `G`, `WASHOUT`, `X_SS` and `X_SF`. Total inflow is `lambda_0 + lambda_i`. Operating `inflow_distribution` (`K`) is a separate H/Y input. |
 | Wind-mast flapping `a_bar1`, `b_bar1` | Supply both current angles in `longitudinal_flap_rad` and `lateral_flap_rad`, or provide `flapping_c_matrix` (N m s/rad) and `flapping_a_matrix` (N m/rad) as four row-major entries each, `flapping_forcing_nm` as the matched-control `(B1, B2)` pair, `flapping_prior_rad`, and a positive `flapping_step_s`. TMPE applies a backward Euler step with the supplied terms held fixed for that step. Supply the local cyclic angles in `lateral_cyclic_mast_rad` and `longitudinal_cyclic_mast_rad` for the force formulas. |
 
 The XV-15 companion input decks list candidate twist stations, lift and

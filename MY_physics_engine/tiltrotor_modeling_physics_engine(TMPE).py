@@ -1190,7 +1190,7 @@ class XV15InPlaneState:
 
     Use local rotor conventions for cyclic controls and wind-mast flapping.
     Angles are radians. The legacy H-bar coefficient field is audited as a
-    candidate pending verification of the A-30 symbol.
+    candidate pending a sourced definition and value for A-30's C1R/L.
     """
 
     source: str = ''
@@ -1340,10 +1340,8 @@ HUB_GEOMETRY_NEEDED = (
 WIND_MAST_AZIMUTH_SOURCE = 'NASA CR-166536 pp. A-17–A-20, atan2(V_HM, U_HM) in the local rotor frame'
 WIND_MAST_FORCE_SOURCE = 'NASA CR-166536 pp. A-30–A-31, Section 9'
 MAST_FORCE_ROTATION_SOURCE = 'NASA CR-166536 p. A-31, Section 10'
-H_BAR_BLOCKER = ('Legible NASA CR-166536 p. A-30 scan required to verify the coefficient of '
-                 'the H-bar term λ × (3/2 a-bar1 − p-hat)')
-INDUCED_INFLOW_SCAN_BLOCKER = ('Verify the Q5 denominator grouping and convergence tolerance in the '
-                              'NASA CR-166536 Fig. A1-3 p. A-24 scan, or supply measured per-rotor λ_i')
+H_BAR_BLOCKER = ('Requires a sourced definition and per-rotor operating values for the H-bar inflow '
+                 'coefficient C₁R/L (NASA CR-166536 p. A-30, Section 9)')
 IN_PLANE_STATE_FIELDS = (
     ('lift_slope_per_rad', 'effective blade lift slope a', 'p. A-20'),
     ('cs0', 'blade-pitch constant CS0', 'p. A-21'),
@@ -1817,8 +1815,7 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
         (cyclic_a, 'wind-mast lateral cyclic A-bar1'),
         (cyclic_b, 'wind-mast longitudinal cyclic B-bar1'),
     ) if value is None)
-    # A-30 Section 9: the lambda-term subscript cannot be established from indexed text.
-    # A supplied candidate is visible in the audit and cannot enter the formula.
+    # A-30 Section 9 prints C1R/L. The supplied candidate has no established mapping to that coefficient.
     h_bar = y_bar = None
     candidate = rotor_input_number(state.h_lambda_coefficient) if source else None
     record('in_plane_h_lambda_coefficient', None, 'NASA CR-166536 p. A-30, Section 9', reason=H_BAR_BLOCKER)
@@ -1953,7 +1950,7 @@ def resolve_xv15_induced_inflow(state, audit, *, thrust, mu, lambda_zero):
     if supplied is not None:
         status, reason = 'PROVIDED / NOT ITERATED', 'Sourced operating λ_i supplied'
     else:
-        status, reason = 'UNAVAILABLE', INDUCED_INFLOW_SCAN_BLOCKER
+        status, reason = 'UNAVAILABLE', 'Supply a sourced operating λ_i. Fig. A1-3 iteration is disabled.'
         if missing:
             reason = 'Missing or invalid: ' + ', '.join(missing) + '. ' + reason
     audit_rotor_value(audit, 'in_plane_induced_iteration_count', None, '1', equation, reason=reason)
@@ -3324,6 +3321,12 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                          'ILLUSTRATIVE / SOFTWARE-TEST ONLY' if demonstration else 'NOT ADVANCED')
     result = dict(final_state=state, elapsed_s=0.0, requested_s=duration_s, rows=[], simplified=polar is None,
                   status='UNAVAILABLE', reason='', first_blocker='', prescribed=prescribed, force_advanced_axes=())
+    if demonstration:
+        if nasa:
+            result['force_model'] = 'Planar rotor-force projection, NASA wing-pylon lift/drag and weight.'
+        else:
+            wing_model = 'constant CL/CD' if polar is None else 'user polar'
+            result['force_model'] = f'Held Phase 1 axial thrust, wing lift/drag ({wing_model}) and weight in a planar balance.'
     coefficient_audit = transition_thrust_coefficient_audit(takeoff)
     fixture = takeoff.get('external_force_provider', False) or any(
         takeoff[side].get('ct_status') == 'ASSUMED' or illustrative_rotor_status(
@@ -3429,6 +3432,7 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                                                if demonstration else 'Phase 1 model. Held values are retained as diagnostics.')
     start_blocker = conversion['reason'] if conversion is not None else ''
     supported_handoff = not (fixture or reduced_phase1_loads) and takeoff['motion']['takeoff_status'] == 'AIRBORNE'
+    result['supported_handoff'] = supported_handoff
     if not start_blocker and not legacy and (prescribed or not wants_demo) and not supported_handoff:
         missing_start = [flag for value, flag in (
             (prescribed_start_height_m, '--transition-start-height-m'),
@@ -3746,11 +3750,8 @@ def compact_aero_reason(row):
 
 def report_nacelle_conversion(conversion):
     print('\nNACELLE CONVERSION — PRESCRIBED SCHEDULE')
-    print(f"Conversion elapsed: {conversion['elapsed_s']:.6g} / {conversion['requested_s']:.6g} s | {conversion['status']}")
     print(CONVERSION_STATE_ASSUMPTION)
-    if conversion['reason']:
-        print(f"Blocker — {conversion['reason']}")
-    else:
+    if conversion['checkpoints']:
         print('Conversion checkpoints at the start, near every 2.5 s on the timestep grid, and at the end.')
         columns = (('Elapsed (s)', 'conversion_time_s'), ('Nac L (deg)', 'left_nacelle_deg'),
                    ('Nac R (deg)', 'right_nacelle_deg'))
@@ -3758,37 +3759,198 @@ def report_nacelle_conversion(conversion):
                            [tuple(report_cell(row[key]) for _, key in columns) for row in conversion['checkpoints']])
 
 
+def report_phase2_missing_data(result, row):
+    """Summarize independent gaps without repeating downstream unavailable loads."""
+    def group(title, items):
+        if items:
+            print(title)
+            for number, item in enumerate(items, 1):
+                print(f"  {number}. " + ' — '.join(item))
+
+    def rotor_gap(field):
+        return any(row.get(f'{side}_{field}') is None for side in ('left', 'right'))
+
+    def installed_load_missing(axis):
+        return rotor_gap(f'rotor_{axis}_n') or any(
+            illustrative_rotor_status(row.get(f'{side}_rotor_{axis}_status')) for side in ('left', 'right'))
+
+    print('\nPHYSICS DATA STILL MISSING')
+    conversion = result.get('conversion')
+    start_blocker = row.get('blocker_initial_state', '')
+    supported_handoff = result['supported_handoff']
+    start = []
+    if ('positive height AGL' in start_blocker
+            or not supported_handoff and row['phase2_start_height_source'] == 'PHASE 1 RETAINED STATE'):
+        start.append(('Start height AGL', 'establish the forward-flight handoff', 'source not found',
+                      'Supply a supported height with --transition-start-height-m.'))
+    if not supported_handoff and row['phase2_start_velocity_source'] == 'PHASE 1 RETAINED STATE':
+        start.append(('Start velocity', 'establish ground-relative motion and airflow', 'source not found',
+                      'Supply forward/right/up velocity with --transition-start-velocity.'))
+    if conversion and conversion['status'] == 'BLOCKED':
+        start.append(('Starting nacelle angles', 'initialize conversion', 'geometry.xml',
+                      'Supply left/right angles with --transition-start.'))
+    if row.get('mass_kg') is None:
+        start.append(('Aircraft mass', 'calculate weight and acceleration', 'mass.xml',
+                      'Supply mass for the operating configuration.'))
+    group('Start state', start)
+
+    attitude = []
+    if row.get('pitch_attitude_deg') is None:
+        attitude.append(('Initial pitch', 'project airflow into body axes', 'source not found',
+                         'Supply --transition-pitch-deg.'))
+    attitude.append(('Attitude and body-rate histories', 'resolve changing airflow and attitude',
+                     'CR-166536 pp. A-189–A-222', 'Supply time-aligned roll/pitch/yaw and p/q/r.'))
+    group('Attitude', attitude)
+
+    in_plane_loads_missing = any(installed_load_missing(axis) for axis in 'hy')
+    flow = []
+    if rotor_gap('rotor_rpm') or any(
+            row.get(f'{side}_rotor_rpm_status') == HELD_HOVER_RPM_STATUS for side in ('left', 'right')):
+        flow.append(('Operating rotor RPM', 'scale tip speed and hub-flow ratios', 'rotor.xml (design hover)',
+                     'Supply time-aligned shaft RPM for each rotor.'))
+    if rotor_gap('in_plane_induced_inflow'):
+        factors = [symbol for field, symbol in (
+            ('ground_effect_factor', 'G'), ('washout', 'WASHOUT'), ('side_by_side_factor', 'X_SS'),
+            ('tandem_factor', 'X_SF'), ('tip_loss_factor', 'B'),
+        ) if (field != 'tip_loss_factor' or result['rows']) and rotor_gap(f'in_plane_{field}')]
+        next_step = 'Supply operating λ_i per rotor'
+        if factors:
+            next_step += '. For iteration, source ' + ', '.join(factors)
+        flow.append(('Induced inflow λ_i', 'resolve disk inflow and induced velocity',
+                     'CR-166536 p. A-24, Fig. A1-3', next_step + '.'))
+    if in_plane_loads_missing and rotor_gap('in_plane_inflow_distribution'):
+        flow.append(('Inflow distribution K', 'resolve skewed inflow for H/Y', 'CR-166536 p. A-29',
+                     'Supply operating K for each rotor.'))
+    group('Rotor flow and inflow', flow)
+
+    forces = []
+    if installed_load_missing('t'):
+        forces.append(('Installed per-rotor thrust T', 'resolve axial load at the operating point',
+                       'CR-166536 pp. A-24–A-25', 'Supply matched thrust measurements or a thrust map.'))
+    if in_plane_loads_missing:
+        forces.append(('H-bar coefficient C₁R/L', 'resolve the H-bar inflow term', 'CR-166536 p. A-30, §9',
+                       'Source its definition and operating values, or supply matched mast-axis H/Y.'))
+        if any(rotor_gap(f'in_plane_{field}') for field in ('cs0', 'cs1', 'cs2', 'cc1', 'cc2')):
+            forces.append(('Blade-pitch constants CS0–CS2, CC1–CC2', 'evaluate H/Y pitch terms',
+                           'CR-166536 pp. A-14–A-15, A-21', 'Supply the constants or matching blade twist integrals.'))
+        if rotor_gap('in_plane_longitudinal_flap_rad') or rotor_gap('in_plane_lateral_flap_rad'):
+            forces.append(('Wind-mast flapping ā₁ and b̄₁', 'evaluate in-plane loads',
+                           'CR-166536 pp. A-22, A-26–A-28', 'Supply matched flapping states per rotor.'))
+    group('Rotor forces', forces)
+
+    airframe = []
+    state = result['final_state']
+    common_mast = row.get('beta_m_deg')
+    if (common_mast is None and state.left_nacelle_angle_deg is not None
+            and state.left_nacelle_angle_deg == state.right_nacelle_angle_deg):
+        common_mast = 90 - state.left_nacelle_angle_deg
+    if row.get('wing_wake_status', 'UNAVAILABLE') == 'UNAVAILABLE' and (common_mast is None or common_mast <= 30):
+        airframe.append(('Wing wake footprint and local loads', 'resolve wake-immersed wing forces',
+                         'CR-166536 pp. A-60, A-69–A-70', 'Supply matched immersed area and local load data.'))
+    if row.get('wing_alpha_deg') is not None and (row.get('cl') is None or row.get('cd') is None):
+        airframe.append(('Wing-pylon polar coverage', 'resolve lift and drag at the evaluated condition',
+                         'CR-166536 Appendix B, Tables 4-I–4-V', 'Supply CL/CD at the run’s AoA, Mach, mast and flap settings.'))
+    airframe.extend((
+        ('Fuselage load tables', 'resolve body forces and moments', 'CR-166536 pp. A-41–A-44, B-26–B-30',
+         'Recover the dimensioned AoA and sideslip tables.'),
+        ('Horizontal tail load data', 'resolve stabilizer forces and moments', 'CR-166536 pp. A-78–A-88',
+         'Supply stabilizer coefficients and local wake data.'),
+        ('Vertical tail load data', 'resolve fin forces and moments', 'CR-166536 pp. A-89–A-102',
+         'Supply fin coefficients and local flow data.'),
+    ))
+    group('Wing/airframe', airframe)
+
+    group('CG, moments and inertia', (
+        ('Operating CG and load-point geometry', 'resolve moment arms and hub rate corrections',
+         'CR-166536 pp. A-18–A-19, 43', 'Supply signed CG-to-hub and airframe load arms.'),
+        ('Rotor hub couples', 'complete the CG moment balance', 'CR-166536 pp. A-31–A-33',
+         'Supply shaft and flapping couples for each rotor.'),
+        ('Operating inertia tensor', 'solve angular acceleration', 'inertia.xml and CR-166536 pp. 42–43',
+         'Supply moments and products of inertia for the conversion configuration.'),
+    ))
+    group('Controls', (
+        ('Rotor collective and cyclic', 'resolve blade pitch and control response', 'CR-166536 pp. A-21, A-123–A-133',
+         'Supply root collective and A1/B1 histories with the conversion mixer.'),
+        ('Surface deflection histories', 'resolve control-induced loads', 'controls.xml and CR-166536 pp. A-123–A-133',
+         'Supply time-aligned aileron, elevator and rudder deflections.'),
+    ))
+
+
 def report_timed_transition(result, audit_path=None, *, verbose=False):
     conversion = result.get('conversion')
     if conversion is None:
         print('\nPHASE 2 — TIMED TRANSITION')
     else:
-        report_nacelle_conversion(conversion)
         print('\nPHASE 2 — FORWARD FLIGHT')
     rows = result['rows']
     checkpoints = transition_checkpoints(rows)
-    print(f"Phase 2 elapsed: {result['elapsed_s']:.6g} / {result['requested_s']:.6g} s")
-    status, reason = result['status'], result['reason']
-    if not verbose and rows and rows[-1]['aero_reason']:
-        reason = reason.replace(rows[-1]['aero_reason'], compact_aero_reason(rows[-1]), 1)
-    audit = rows[-1] if rows else result.get('preflight_audit', {})
+    audit = rows[-1] if rows else result['preflight_audit']
+    mode = {'PRESCRIBED KINEMATIC': 'PRESCRIBED', 'ILLUSTRATIVE PLANAR FORCE DEMONSTRATION': 'ILLUSTRATIVE',
+            'STRICT PHYSICS': 'STRICT'}[audit['phase2_requested_mode']]
+    elapsed = result['elapsed_s']
+    status = result['status']
+    outcome = {'PRESCRIBED': 'COMPLETED', 'CALCULATED': 'COMPLETED', 'GROUND CONTACT': 'STOPPED AT GROUND CONTACT',
+               'UNAVAILABLE': 'STOPPED EARLY' if elapsed > 0 else 'BLOCKED'}[status]
+    print('\nRUN STATUS')
+    print(f'Phase 2 — {mode} / {outcome}')
     if audit.get('phase2_mode_source'):
-        print(f"Selected mode — {audit['phase2_requested_mode']} | {audit['phase2_mode_source']}")
-    if result.get('prescribed') and rows:
-        print(f'Phase 2 demonstration — {PRESCRIBED_TRANSITION}')
-        if conversion is None:
-            print('Prescribed updates — forward, right and up position and both nacelle angles.')
-        else:
-            print('Prescribed updates — forward, right and up position with nacelles held at their targets.')
-        print('Velocity and supplied attitude are held. Forces are diagnostic only. No rotational state advances.')
-    elif result['force_advanced_axes']:
-        print(f'Phase 2 force-based — ILLUSTRATIVE / {status}')
-        print('Axes advanced by forces — ' + ', '.join(result['force_advanced_axes']))
-        print('Rightward translation and roll, pitch and yaw do not advance.')
+        print(f"Mode selection — {audit['phase2_mode_source']}")
+    if conversion is None:
+        print('Conversion — scheduled within the forward-flight clock.')
     else:
-        print(f"Phase 2 {audit.get('phase2_requested_mode', 'physics request').lower()} — BLOCKED")
-        print('Axes advanced by forces — none')
-    if audit.get('phase2_force_inputs'):
+        print(f"Conversion elapsed — {conversion['elapsed_s']:.6g} / {conversion['requested_s']:.6g} s "
+              f"({conversion['status']})")
+    print(f"Forward-flight elapsed — {elapsed:.6g} / {result['requested_s']:.6g} s")
+    blocker = result['first_blocker'] or result['reason']
+    if mode != 'STRICT' and status == 'UNAVAILABLE':
+        if rows and rows[-1]['aero_reason']:
+            blocker = blocker.replace(rows[-1]['aero_reason'], compact_aero_reason(rows[-1]), 1)
+        print(f'Run stopped — {blocker}')
+
+    print('\nWHAT ADVANCED')
+    if result['prescribed'] and elapsed > 0:
+        print('Axes advanced — forward, right and up (position)')
+        print('Force model — none for motion. Position follows prescribed constant velocity.')
+    elif result['force_advanced_axes']:
+        axes = ('vertical (up)' if axis == 'vertical' else axis for axis in result['force_advanced_axes'])
+        print('Axes advanced — ' + ' and '.join(axes))
+        print('Force model — ' + result['force_model'])
+    else:
+        print('Axes advanced — none')
+        print('Force model — none for motion.' + (' Component loads are diagnostic.' if rows else ''))
+    if conversion and conversion['status'] == 'COMPLETED':
+        print('Nacelles — prescribed angles during conversion, then held at the targets.')
+    elif conversion is None and elapsed > 0:
+        print('Nacelles — prescribed angles during forward flight.')
+
+    if mode == 'STRICT' and outcome != 'COMPLETED':
+        print('\nSTRICT-MODE GATE')
+        print(blocker)
+    report_phase2_missing_data(result, audit)
+    if verbose:
+        if conversion:
+            report_nacelle_conversion(conversion)
+        report_phase2_details(result, audit)
+    if checkpoints:
+        print('\nPHASE 2 CHECKPOINTS')
+        print('Start, every 2.5 s, and end, using nearest evaluated timesteps.')
+        columns = (('t (s)', 'phase2_time_s'), ('Nac L (deg)', 'left_nacelle_deg'),
+                   ('Nac R (deg)', 'right_nacelle_deg'), ('AGL (m)', 'height_agl_m'),
+                   ('Fwd (m/s)', 'forward_velocity_mps'), ('Up (m/s)', 'vertical_velocity_mps'),
+                   ('Lift (N)', 'lift_n'), ('Drag (N)', 'drag_n'), ('Net up (N)', 'net_up_n'))
+        print_report_table([label for label, _ in columns],
+                           [tuple(report_cell(row.get(key)) for _, key in columns) for row in checkpoints])
+        if verbose:
+            report_transition_checkpoint_details(checkpoints)
+    else:
+        print('Phase 2 checkpoints — NOT EVALUATED')
+    print('\nCSV OUTPUTS')
+    report_transition_csvs(result, checkpoints, audit_path)
+
+
+def report_phase2_details(result, audit):
+    rows = result['rows']
+    if rows and audit.get('phase2_force_inputs'):
         left = report_cell(audit['phase1_handoff_left_nacelle_deg']) or 'unavailable'
         right = report_cell(audit['phase1_handoff_right_nacelle_deg']) or 'unavailable'
         print(f"Phase 1 handoff — {audit['phase1_handoff_status']} | {audit['phase1_handoff_model_status']} | "
@@ -3805,46 +3967,17 @@ def report_timed_transition(result, audit_path=None, *, verbose=False):
               f"({first['phase2_start_velocity_source']})")
         pitch_display = 'UNAVAILABLE' if pitch is None else f'{pitch:g}° (USER-PRESCRIBED)'
         print(f"Start nacelles L/R {left}/{right} deg ({first['phase2_start_nacelle_source']}) | Pitch {pitch_display}")
-    first_blocker = result.get('first_blocker') or audit.get('first_physics_blocker')
-    if first_blocker:
-        print(f'First missing physics input — {first_blocker}')
-    if reason:
-        label = 'Blocker' if status == 'UNAVAILABLE' else 'Outcome'
-        print(f'{label} — {reason}')
-    if audit:
-        print('\nAIRCRAFT LOAD AVAILABILITY')
-        axes = [(f'Body {axis}', f'total_body_f{letter}_n', 'N') for axis, letter in zip(PHASE2_BODY_AXES, 'xyz')]
-        axes += [(f'CG {axis}', f'total_body_{axis}_moment_nm', 'N·m') for axis in PHASE2_MOMENT_AXES]
-        print_report_table(('Axis', 'Status', 'Value', 'Unit'), [
-            (axis, audit.get(f'{key}_status', 'UNAVAILABLE'), report_cell(audit.get(key)), unit)
-            for axis, key, unit in axes])
-        print('\nPHASE 2 BLOCKERS BY SUBSYSTEM')
-        for group, label in PHASE2_BLOCKER_GROUPS:
-            details = audit.get(f'blocker_{group}', '')
-            if details:
-                if not verbose and group == 'rotor':
-                    details = ' | '.join(part for part in details.split(' | ') if 'in-plane inputs:' not in part)
-                print(f'{label} — {details}')
-        print(f"Phase 2 assumptions — {audit['phase2_assumptions']}")
-        if audit.get('phase2_force_inputs'):
-            print('\nFORCE DEMONSTRATION LOADS' + (' AT LAST EVALUATION' if rows else ''))
-            for entry in audit['phase2_force_inputs'].split(' | '):
-                print('  ' + entry)
-    if checkpoints:
-        print('\nPHASE 2 CHECKPOINTS')
-        print('Start, every 2.5 s, and end, using nearest evaluated timesteps.')
-        columns = (('t (s)', 'phase2_time_s'), ('Nac L (deg)', 'left_nacelle_deg'),
-                   ('Nac R (deg)', 'right_nacelle_deg'), ('AGL (m)', 'height_agl_m'),
-                   ('Fwd (m/s)', 'forward_velocity_mps'), ('Up (m/s)', 'vertical_velocity_mps'),
-                   ('Lift (N)', 'lift_n'), ('Drag (N)', 'drag_n'), ('Net up (N)', 'net_up_n'))
-        print_report_table([label for label, _ in columns],
-                           [tuple(report_cell(row.get(key)) for _, key in columns) for row in checkpoints])
-        if verbose:
-            report_transition_checkpoint_details(checkpoints)
-    else:
-        print('Phase 2 checkpoints — NOT EVALUATED')
-    print('\nCSV OUTPUTS')
-    report_transition_csvs(result, checkpoints, audit_path)
+    print('\nAIRCRAFT LOAD AVAILABILITY')
+    axes = [(f'Body {axis}', f'total_body_f{letter}_n', 'N') for axis, letter in zip(PHASE2_BODY_AXES, 'xyz')]
+    axes += [(f'CG {axis}', f'total_body_{axis}_moment_nm', 'N·m') for axis in PHASE2_MOMENT_AXES]
+    print_report_table(('Axis', 'Status', 'Value', 'Unit'), [
+        (axis, audit.get(f'{key}_status', 'UNAVAILABLE'), report_cell(audit.get(key)), unit)
+        for axis, key, unit in axes])
+    print(f"Phase 2 assumptions — {audit['phase2_assumptions']}")
+    if rows and audit.get('phase2_force_inputs'):
+        print('\nFORCE DEMONSTRATION LOADS AT LAST EVALUATION')
+        for entry in audit['phase2_force_inputs'].split(' | '):
+            print('  ' + entry)
 
 
 def report_transition_checkpoint_details(checkpoints):
@@ -4604,9 +4737,7 @@ def report_data_status(takeoff, transition, aircraft, polar):
             print(f'Wing AoA (last Phase 2 evaluation): NOT CALCULATED — {row["aero_reason"]}')
     else:
         print('Wing AoA (Phase 2): NOT EVALUATED — no Phase 2 steps were evaluated.')
-    if transition['status'] == 'UNAVAILABLE':
-        print(f"Phase 2 blocker: {transition['reason']}")
-    elif transition['rows'] and transition['rows'][-1]['aero_reason']:
+    if transition['rows'] and transition['rows'][-1]['aero_reason']:
         print(f"Last wing force evaluation: UNAVAILABLE — {transition['rows'][-1]['aero_reason']}")
     inputs = ('design_gross', 'nacelle_angle_deg', 'wing_area_ft2')
     if isinstance(polar, TransitionPolar):
@@ -4750,10 +4881,6 @@ def report_status_summary(takeoff, transition, polar):
                 f'{side}_rotor_h_bar_n', f'{side}_rotor_y_bar_n', f'{side}_rotor_h_n', f'{side}_rotor_y_n',
                 f'c_rf_{side}')), row.get(f'{side}_force_coefficient_status', ''))
             for side in ('left', 'right')])
-        missing = [f'{side.title()} {force.upper()}' for side in ('left', 'right') for force in ('t', 'h', 'y')
-                   if row.get(f'{side}_rotor_{force}_status') == 'UNAVAILABLE']
-        if missing:
-            print('Unresolved inputs — ' + ', '.join(missing) + ' unavailable. See the rotor CSV and wide audit.')
         if any(illustrative_rotor_status(row.get(f'{side}_rotor_{force}_status'))
                for side in ('left', 'right') for force in ('h', 'y')):
             print('Selected H/Y include illustrative or assumed values. See per-rotor statuses in the CSV.')
@@ -4772,14 +4899,7 @@ def report_status_summary(takeoff, transition, polar):
         angle = row['wing_alpha_deg']
         aoa_status = row['wing_alpha_status']
         print('Wing AoA — ' + (f'{report_cell(angle)}° | ' if angle is not None else '') + aoa_status)
-        if row['aero_reason'] and transition['status'] != 'UNAVAILABLE':
-            print(f'Wing force blocker — {compact_aero_reason(row)}')
 
-    print('\nMODEL LIMITS')
-    print('XV-15 transition performance — UNAVAILABLE. Installed rotor maps and wing wake loads are missing.')
-    print(f'Longitudinal 3-DoF — UNAVAILABLE. {LONGITUDINAL_3DOF_BLOCKER}')
-    print('Built-in rotor airflow uses XML design-hover RPM. Installed Phase 2 thrust requires separate operating data.')
-    print('Full aircraft loads and rotational motion require the inputs listed in the audit.')
     print('See the wide audit for per-step sources and blockers. Use --verbose for the detailed terminal report.')
 
 

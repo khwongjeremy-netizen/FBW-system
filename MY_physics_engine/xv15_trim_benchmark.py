@@ -126,4 +126,4 @@ def report_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_p
         if row['calculated'] is None:
             method += ' (UNAVAILABLE)'
         print(f"{row['side']:<6} {row['quantity']:<27} {printed:>11} {calculated:>13} {delta:>13}  {method}")
-    print('Independent H/Y require the verified CR-166536 A-30 H-bar term and matched blade and rotor-flow inputs.')
+    print('Independent H/Y require the CR-166536 A-30 H-bar coefficient C₁R/L and matched blade and rotor-flow inputs.')
