@@ -1316,6 +1316,9 @@ class XV15RotorInputs:
     right_hub_offset_body_m: tuple | None = None
     left_hub_offset_source: str = ''
     right_hub_offset_source: str = ''
+    body_rate_mode: str | None = None
+    body_rates_source: str = ''
+    illustrative_hub_offsets: bool = False
 
 
 ILLUSTRATIVE_ROTOR_FLOW = 'ILLUSTRATIVE / UNVALIDATED'
@@ -1323,11 +1326,13 @@ ILLUSTRATIVE_CALCULATION = 'CALCULATED / ' + ILLUSTRATIVE_ROTOR_FLOW
 XV15_LATERAL_MAST_TILT_DEG = 1.0
 XV15_MAST_TILT_SOURCE = 'NASA CR-166535 Appendix I p. I-2 (XV-15 PHIM)'
 PLANAR_V_SOURCE = 'TMPE Phase 2 planar model omits cross-plane flow and lateral motion'
-ZERO_RATES_SOURCE = 'TMPE Phase 2 has no rotational dynamics'
+ZERO_RATES_SOURCE = 'TMPE fixed-attitude zero-rate software assumption'
+PRESCRIBED_RATES_ASSUMPTION = ('Constant user-prescribed body rates correct rotor airflow. '
+                              'The model holds attitude fixed and omits rotational motion.')
 SPATIAL_ROTOR_FLOW_SOURCE = 'TMPE Phase 2 wind and prescribed attitude/rate inputs'
 HUB_XML_INSPECTED = (
     'geometry.xml: notebooklm_geometry_recovery/item[@name=hub_{left,right}_{fs,bl,wl}_in] '
-    '(conversion tilt-axis datum), candidate_cg_{fs,bl,wl}_in (unverified), '
+    '(unverified conversion tilt-axis datum), candidate_cg_{fs,bl,wl}_in (unverified), '
     'geometry/wing/span and pylon_spindle/butt_line_{left,right} (tilt-axis spacing); '
     'mass.xml: cg[@name=nominal_fuselage_station]; '
     'inertia.xml: moments_of_inertia/centre_of_gravity/@station_in (CG station only)'
@@ -2069,13 +2074,18 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
     sound_speed = speed_of_sound_mps(temperature_c)
     p, q, r = map(rotor_input_number, inputs.body_rates_rad_s)
     rates_known = None not in (p, q, r)
-    rates_status = 'ASSUMED' if inputs.planar_kinematics else 'PROVIDED'
-    rates_source = ZERO_RATES_SOURCE if inputs.planar_kinematics else source
+    fixed_rates = inputs.body_rate_mode == 'fixed'
+    prescribed_rates = inputs.body_rate_mode == 'prescribed'
+    rates_status = ('USER-PRESCRIBED' if prescribed_rates else
+                    'ASSUMED' if fixed_rates or inputs.planar_kinematics else 'PROVIDED')
+    rates_source = inputs.body_rates_source or (ZERO_RATES_SOURCE if rates_status == 'ASSUMED' else source)
     beta_deg = rotor_input_number(beta_deg)
     if beta_deg is not None and not 0 <= beta_deg <= 90:
         beta_deg = None
     if rotor_mast_angles_deg is None:
         rotor_mast_angles_deg = (beta_deg, beta_deg)
+    rotor_mast_angles_deg = tuple(angle if angle is not None and 0 <= angle <= 90 else None
+                                  for angle in map(rotor_input_number, rotor_mast_angles_deg))
     phi_deg = rotor_input_number(inputs.lateral_mast_tilt_deg)
     if phi_deg is not None:
         phi = math.radians(phi_deg)
@@ -2086,11 +2096,46 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
     geometry_status = 'PROVIDED'
     if rotor_mast_angles_deg[0] == rotor_mast_angles_deg[1]:
         lever_terms = tuple(map(rotor_input_number, inputs.hub_offsets_m))
-        common_mast_angle = rotor_input_number(rotor_mast_angles_deg[0])
-        if (phi_deg is not None and common_mast_angle is not None and 0 <= common_mast_angle <= 90
-                and inputs.hub_geometry is not None):
+        common_mast_angle = rotor_mast_angles_deg[0]
+        if None not in (phi_deg, common_mast_angle) and inputs.hub_geometry is not None:
             lever_terms = inputs.hub_geometry.lever_terms_m(math.radians(common_mast_angle), phi)
             geometry_status = calculated_status
+
+    def resolve_hub_arm(sign, mast_angle, signed_offset, arm_source):
+        status = geometry_status
+        if signed_offset is not None:
+            offset = (tuple(map(rotor_input_number, signed_offset))
+                      if isinstance(signed_offset, (tuple, list)) and len(signed_offset) == 3 else (None,) * 3)
+            status = 'ILLUSTRATIVE / UNVERIFIED' if inputs.illustrative_hub_offsets else 'PROVIDED'
+        else:
+            lx, ly, lz = lever_terms
+            if status == 'PROVIDED' and None not in (mast_angle, phi_deg) and inputs.hub_geometry is not None:
+                lx, ly, lz = inputs.hub_geometry.lever_terms_m(math.radians(mast_angle), phi)
+                status = calculated_status
+            offset = (lx, None if ly is None else sign * ly, None if lz is None else -lz)
+        arm_source = (arm_source.strip() if isinstance(arm_source, str) else '') or source
+        return offset, status if None not in offset and arm_source else 'UNAVAILABLE', arm_source
+
+    sides = ('left', 'right')
+    hub_arms = tuple(
+        resolve_hub_arm(sign, mast_angle, offset, arm_source)
+        for sign, mast_angle, offset, arm_source in zip(
+            (-1, 1), rotor_mast_angles_deg,
+            (inputs.left_hub_offset_body_m, inputs.right_hub_offset_body_m),
+            (inputs.left_hub_offset_source, inputs.right_hub_offset_source)))
+    geometry_known = all(status != 'UNAVAILABLE' for _, status, _ in hub_arms)
+    geometry_blocker = ''
+    if prescribed_rates and not geometry_known:
+        gaps = []
+        for side, (offset, _, arm_source) in zip(sides, hub_arms):
+            axes = ', '.join(axis for axis, value in zip('xyz', offset) if value is None)
+            if axes:
+                gaps.append(f'{side} {axes}')
+            elif not arm_source:
+                gaps.append(f'{side} offset source')
+        geometry_blocker = ('Prescribed body-rate airflow requires sourced, signed CG-to-hub x/y/z offsets '
+                            f'in body axes for both rotors (m). Missing or invalid: {"; ".join(gaps)}. '
+                            'The bundled XML conversion-axis coordinates and candidate CG are unverified for this use.')
     diameter = rotor_input_number(aircraft.rotor_diameter_ft, positive=True)
     radius = diameter * 0.3048 / 2 if diameter is not None else None
     blades = rotor_input_number(getattr(aircraft, 'rotor_blades_per_hub', None), positive=True)
@@ -2108,6 +2153,7 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
     audit = dict(body_u_mps=u, body_v_mps=v, body_w_mps=w, body_velocity_status=body_status,
                  body_p_rad_s=p, body_q_rad_s=q, body_r_rad_s=r,
                  body_rates_status=rates_status if rates_known else 'UNAVAILABLE',
+                 body_rate_geometry_blocker=geometry_blocker,
                  lateral_mast_tilt_deg=phi_deg, lxh_m=lxh, lyh_m=lyh, lzh_m=lzh,
                  lateral_mast_tilt_status='PROVIDED' if phi_deg is not None else 'UNAVAILABLE',
                  lateral_mast_tilt_source=inputs.lateral_mast_tilt_source or source,
@@ -2163,44 +2209,25 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
     if not source:
         missing.append('source for the rotor operating inputs')
 
-    geometry_statuses = []
     selected_force_assumptions = [inputs.assumptions] if inputs.assumptions else []
-    wind_mast_assumptions = (
-        'Planar model assumes V = p = q = r = 0 and omits cross-plane wind.'
-        if inputs.planar_kinematics else inputs.assumptions
-    )
-    for side, sign, operating_point, mast_angle_deg, signed_offset, arm_source in (
-        ('left', -1, inputs.left, rotor_mast_angles_deg[0], inputs.left_hub_offset_body_m, inputs.left_hub_offset_source),
-        ('right', 1, inputs.right, rotor_mast_angles_deg[1], inputs.right_hub_offset_body_m, inputs.right_hub_offset_source),
-    ):
-        mast_angle_deg = rotor_input_number(mast_angle_deg)
-        if mast_angle_deg is not None and not 0 <= mast_angle_deg <= 90:
-            mast_angle_deg = None
+    wind_mast_assumptions = inputs.assumptions
+    if fixed_rates:
+        wind_mast_assumptions += ' Fixed-attitude assumption sets p = q = r = 0 rad/s.'
+    elif prescribed_rates:
+        wind_mast_assumptions += ' ' + PRESCRIBED_RATES_ASSUMPTION
+    if geometry_blocker:
+        missing.append(geometry_blocker)
+    for side, sign, operating_point, mast_angle_deg, (offset, offset_status, arm_source) in zip(
+            sides, (-1, 1), (inputs.left, inputs.right), rotor_mast_angles_deg, hub_arms):
         axes_known = None not in (mast_angle_deg, phi_deg)
         if mast_angle_deg is not None:
             beta = math.radians(mast_angle_deg)
             sin_beta = math.sin(beta)
             cos_beta = 0.0 if mast_angle_deg == 90 else math.cos(beta)
-        offset_status = geometry_status
-        if signed_offset is not None:
-            x, y_offset, z = map(rotor_input_number, signed_offset)
-            offset_status = 'PROVIDED'
-        else:
-            lx, ly, lz = lever_terms
-            if geometry_status == 'PROVIDED' and axes_known and inputs.hub_geometry is not None:
-                lx, ly, lz = inputs.hub_geometry.lever_terms_m(beta, phi)
-                offset_status = calculated_status
-            x = lx
-            y_offset = None if ly is None else sign * ly
-            z = None if lz is None else -lz
-        offset_known = None not in (x, y_offset, z)
-        arm_source = (arm_source.strip() if isinstance(arm_source, str) else '') or source
-        if not offset_known:
-            offset_status = 'UNAVAILABLE'
-            if not zero_body_rates:
-                missing.extend(f'{side} CG-to-hub body {axis} for rate correction'
-                               for axis, value in zip(('x', 'y', 'z'), (x, y_offset, z)) if value is None)
-        geometry_statuses.append(offset_status)
+        x, y_offset, z = offset
+        if not prescribed_rates and not zero_body_rates:
+            missing.extend(f'{side} CG-to-hub body {axis} for rate correction'
+                           for axis, value in zip('xyz', offset) if value is None)
         rpm = rotor_input_number(operating_point.rpm, positive=True)
         t, h, y = map(rotor_input_number, (operating_point.t_n, operating_point.h_n, operating_point.y_n))
         missing.extend(f'{side} {label}' for value, label in (
@@ -2235,12 +2262,15 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
             tip_mach = rotor_input_number(math.hypot(cg_airspeed + shaft_tip_speed * cos_beta,
                                                      shaft_tip_speed * sin_beta) / sound_speed)
         # A-18 and A-19 use omega × (CG to hub) in forward/right/down axes.
-        neg_y = None if y_offset is None else -y_offset
-        neg_z = None if z is None else -z
-        neg_x = None if x is None else -x
-        u_hb = sum_products((1, u), (q, z), (r, neg_y))
-        v_hb = sum_products((1, v), (r, x), (p, neg_z))
-        w_hb = sum_products((1, w), (p, y_offset), (q, neg_x))
+        u_hb = v_hb = w_hb = None
+        if not geometry_blocker and (not prescribed_rates or rates_known):
+            neg_y = None if y_offset is None else -y_offset
+            neg_z = None if z is None else -z
+            neg_x = None if x is None else -x
+            u_hb = sum_products((1, u), (q, z), (r, neg_y))
+            v_hb = sum_products((1, v), (r, x), (p, neg_z))
+            w_hb = sum_products((1, w), (p, y_offset), (q, neg_x))
+
         def to_mast(ub, vb, wb):
             vm = sum_products((sign * cos_phi, vb), (sin_phi, wb)) if phi_deg is not None else None
             if not axes_known:
@@ -2250,6 +2280,19 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
             return um, vm, wm
 
         hub_u, hub_v, hub_w = to_mast(u_hb, v_hb, w_hb)
+        hub_velocity_calculated_status = (ILLUSTRATIVE_CALCULATION if inputs.illustrative_hub_offsets else calculated_status)
+        hub_body_source = 'NASA CR-166536 pp. A-18–A-19, V_hub = V_cg + body_rates × offset'
+        hub_mast_source = 'NASA CR-166536 pp. A-18–A-19, local ' + side + ' mast transform'
+        if fixed_rates or prescribed_rates:
+            hub_body_source += ' | ' + rates_source
+            hub_mast_source += ' | ' + rates_source
+        if prescribed_rates and offset_status != 'UNAVAILABLE':
+            hub_body_source += ' | ' + arm_source
+            hub_mast_source += ' | ' + arm_source
+        hub_body_reason = '' if None not in (u_hb, v_hb, w_hb) else geometry_blocker or (
+            'Requires finite CG air-relative velocity and applicable body rates and CG-to-hub offset')
+        hub_mast_reason = '' if None not in (hub_u, hub_v, hub_w) else geometry_blocker or (
+            'Requires finite hub velocity in body axes and applicable mast angles')
         # The translational contribution is independently known without CG arms
         # or rate history. Its shaft-normalized ratios are reference quantities.
         cg_um, cg_vm, cg_wm = to_mast(u, v, w)
@@ -2289,7 +2332,8 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
             q_hat = sum_products((-sin_xi / omega_effective, p_mast), (cos_xi / omega_effective, q_mast))
         state = operating_point.in_plane_state or XV15InPlaneState()
         assumed_thrust = illustrative_rotor_status(operating_point.t_status)
-        calculated_force_status = ILLUSTRATIVE_CALCULATION if assumed_thrust or state.assumptions else 'CALCULATED'
+        calculated_force_status = (ILLUSTRATIVE_CALCULATION
+                                   if assumed_thrust or state.assumptions or inputs.illustrative_hub_offsets else 'CALCULATED')
         derived, derivation_audit = calculate_xv15_blade_performance(
             state, mu=advance_ratio, tip_mach=tip_mach, mast_angle_deg=mast_angle_deg, density=density,
             radius=radius, tip_speed=tip_speed, solidity=solidity, blade_count=blades, thrust_n=t,
@@ -2343,15 +2387,15 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
              if mast_angle_deg is not None else 'UNAVAILABLE'),
             ('beta_m_source', mast_angle_source or 'Supplied rotor mast angle'),
             ('cg_to_hub_x_m', x), ('cg_to_hub_y_m', y_offset), ('cg_to_hub_z_m', z),
-            ('cg_to_hub_status', offset_status), ('cg_to_hub_source', arm_source if offset_known else ''),
+            ('cg_to_hub_status', offset_status), ('cg_to_hub_source', arm_source if offset_status != 'UNAVAILABLE' else ''),
             ('hub_u_body_mps', u_hb), ('hub_v_body_mps', v_hb), ('hub_w_body_mps', w_hb),
             ('hub_velocity_body_status', 'UNAVAILABLE' if (u_hb, v_hb, w_hb) == (None, None, None) else
-             'PARTIAL' if None in (u_hb, v_hb, w_hb) else calculated_status),
-            ('hub_velocity_body_source', 'NASA CR-166536 pp. A-18–A-19, V_hub = V_cg + body_rates × offset'),
+             'PARTIAL' if None in (u_hb, v_hb, w_hb) else hub_velocity_calculated_status),
+            ('hub_velocity_body_source', hub_body_source), ('hub_velocity_body_reason', hub_body_reason),
             ('hub_u_mast_mps', hub_u), ('hub_v_mast_mps', hub_v), ('hub_w_mast_mps', hub_w),
             ('hub_velocity_status', 'UNAVAILABLE' if (hub_u, hub_v, hub_w) == (None, None, None) else
-             'PARTIAL' if None in (hub_u, hub_v, hub_w) else calculated_status),
-            ('hub_velocity_source', 'NASA CR-166536 pp. A-18–A-19'),
+             'PARTIAL' if None in (hub_u, hub_v, hub_w) else hub_velocity_calculated_status),
+            ('hub_velocity_source', hub_mast_source), ('hub_velocity_reason', hub_mast_reason),
             ('wind_azimuth_rad', xi), ('wind_azimuth_status', 'CALCULATED' if xi is not None else 'UNAVAILABLE'),
             ('wind_azimuth_source', WIND_MAST_AZIMUTH_SOURCE),
             ('wind_azimuth_reason', '' if xi is not None else
@@ -2521,13 +2565,14 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
         audit[f'{side}_rotor_rpm_reason'] = '' if rpm is not None else 'Requires finite positive operating RPM'
         audit[f'{side}_rotor_speed_reason'] = (
             '' if omega_effective is not None else 'Requires shaft RPM, body rates and applicable mast angles')
-    geometry_known = 'UNAVAILABLE' not in geometry_statuses
-    audit.update(hub_geometry_status=' / '.join(dict.fromkeys(geometry_statuses)) if geometry_known else 'UNAVAILABLE',
-                 hub_geometry_source=source if geometry_known else '', hub_geometry_note='')
+    audit.update(hub_geometry_status=(' / '.join(dict.fromkeys(status for _, status, _ in hub_arms))
+                                      if geometry_known else 'UNAVAILABLE'),
+                 hub_geometry_source=(' | '.join(dict.fromkeys(arm_source for _, _, arm_source in hub_arms))
+                                      if geometry_known else ''), hub_geometry_note='')
     if not geometry_known:
         effect = ('Zero body rates eliminate the hub-offset velocity terms.' if zero_body_rates else
                   'Required for body-rate corrections to hub velocity and μ.')
-        audit['hub_geometry_note'] = f'Need {HUB_GEOMETRY_NEEDED}. {effect}'
+        audit['hub_geometry_note'] = geometry_blocker or f'Need {HUB_GEOMETRY_NEEDED}. {effect}'
     force_assumptions = ' '.join(dict.fromkeys(selected_force_assumptions))
     audit['rotor_flow_assumptions'] = force_assumptions
     resolved = XV15RotorFlow(source, audit['c_rf_left'], audit['c_rf_right'], audit['mu_left'], audit['mu_right'],
@@ -4799,6 +4844,23 @@ def report_run_summary(transition, takeoff, end_angles):
         print(PROTOTYPE_LABEL)
     print(f"Timestep — {row['timestep_s']:g} s ({row['timestep_status']}) | "
           f"Target nacelles — {end_angles[0]:g}° L / {end_angles[1]:g}° R ({row['transition_end_status']})")
+    rate_mode = row.get('body_rate_mode')
+    if rate_mode:
+        source = row['body_rate_mode_source']
+        status = row['body_rate_input_status']
+        input_source = row['body_rate_input_source']
+        labels = {'fixed': 'FIXED', 'prescribed': 'PRESCRIBED', 'initial-only': 'INITIAL DIAGNOSTIC'}
+        print(f'Phase 2 body-rate mode — {labels[rate_mode]} | {source}')
+        if rate_mode == 'fixed':
+            print(f'  p = q = r = 0 rad/s | {status} | {input_source}')
+        else:
+            rates = tuple(row[f'phase2_selected_{axis}_rad_s'] for axis in 'pqr')
+            deg_s = ', '.join(f'{math.degrees(rate):.6g}' for rate in rates)
+            rad_s = ', '.join(f'{rate:.6g}' for rate in rates)
+            print(f'  (p, q, r) = ({deg_s}) deg/s = ({rad_s}) rad/s | {status} | {input_source}')
+        if rate_mode == 'prescribed':
+            print('  Prescribed rates correct rotor airflow at each evaluation. The airflow projection uses fixed '
+                  'attitude, and aircraft rotational motion is outside this mode.')
     inputs = (
         ('Air density (kg/m³)', 'air_density_kg_m3', 'air_density_status'),
         ('Wind speed (m/s)', 'wind_speed_mps', 'wind_speed_status'),
@@ -4841,7 +4903,7 @@ def report_takeoff_summary(result, duration_s):
             print('Phase 1 takeoff not simulated.')
 
 
-def report_status_summary(takeoff, transition, polar):
+def report_status_summary(takeoff, transition, polar, *, verbose=False):
     evaluated = transition['rows']
     row = evaluated[-1] if evaluated else transition['preflight_audit']
     print('\nROTOR STATUS')
@@ -4871,6 +4933,17 @@ def report_status_summary(takeoff, transition, polar):
                 f'{side}_rotor_rpm', f'{side}_in_plane_effective_tip_speed_mps', f'{side}_rotor_tip_mach',
                 f'mu_{side}', f'{side}_in_plane_lambda_zero', f'{side}_wind_azimuth_rad')))
             for side in ('left', 'right')])
+        if not verbose:
+            for side in ('left', 'right'):
+                for frame, key in (('body', 'hub_velocity_body'), ('mast', 'hub_velocity')):
+                    components = ', '.join(report_cell(row.get(f'{side}_hub_{axis}_{frame}_mps')) or '—'
+                                           for axis in 'uvw')
+                    print(f'{side.title()} hub U/V/W ({frame}) — ({components}) m/s'
+                          f' | {row[f"{side}_{key}_status"]} | {row[f"{side}_{key}_source"]}')
+        blocker = row.get('body_rate_geometry_blocker')
+        gate = transition['first_blocker'] or transition['reason']
+        if blocker and blocker not in gate:
+            print(f'Prescribed-rate hub airflow blocker — {blocker}')
         if all(row.get(f'{side}_rotor_rpm_status') == HELD_HOVER_RPM_STATUS for side in ('left', 'right')):
             print('RPM — XML-SOURCED / HELD FIXED (design hover input)')
         if row.get('rotor_flow_status'):
@@ -4969,8 +5042,16 @@ def main(argv=None):
                         help='nose-up-positive pitch for Phase 2 body-axis airflow and NASA wing AoA')
     parser.add_argument('--transition-roll-deg', type=float, help='prescribed right-wing-down Phase 2 roll')
     parser.add_argument('--transition-heading-deg', type=float, help='prescribed Phase 2 heading clockwise from north')
+    parser.add_argument('--transition-body-rate-mode', choices=('fixed', 'prescribed'),
+                        help='Phase 2 rotor airflow with zero rates (default) or constant user-prescribed rates')
+    parser.add_argument('--transition-body-rates-deg-s', metavar='P:Q:R',
+                        help='constant roll, pitch and yaw rates in deg/s for airflow only; '
+                             'use --transition-body-rates-deg-s=-1:2:3 for negative p')
+    parser.add_argument('--transition-demo-hub-offsets-m', metavar='LX:LY:LZ:RX:RY:RZ',
+                        help='illustrative signed CG-to-hub offsets in forward/right/down meters for prescribed-rate '
+                             'demonstrations; use = before a negative LX')
     parser.add_argument('--transition-start-rates-deg-s', metavar='P:Q:R',
-                        help='initial body rates in degrees per second for the first load evaluation')
+                        help='legacy initial body rates in deg/s for the first load evaluation')
     parser.add_argument('--transition-end', metavar='LEFT:RIGHT',
                         help='nacelle conversion targets in degrees, held during Phase 2 (default 0:0)')
     parser.add_argument('--transition-start', metavar='LEFT:RIGHT',
@@ -5043,8 +5124,21 @@ def main(argv=None):
                    '--transition-force-demo' if args.transition_force_demo else
                    '--transition-strict' if args.transition_strict else legacy_demo_option)
     force_demonstration = args.transition_kinematic is None and bool(args.transition_force_demo or legacy_demo_option)
+    body_rate_mode = args.transition_body_rate_mode
+    body_rate_mode_source = '--transition-body-rate-mode' if body_rate_mode else ''
+    if args.transition_body_rates_deg_s is not None:
+        if body_rate_mode == 'fixed':
+            parser.error('--transition-body-rates-deg-s requires prescribed body-rate mode')
+        body_rate_mode = 'prescribed'
+        body_rate_mode_source = body_rate_mode_source or '--transition-body-rates-deg-s'
+    elif body_rate_mode == 'prescribed':
+        parser.error('--transition-body-rate-mode prescribed requires --transition-body-rates-deg-s P:Q:R')
+    if args.transition_start_rates_deg_s is not None:
+        if body_rate_mode is not None:
+            parser.error('--transition-start-rates-deg-s cannot be combined with the Phase 2 body-rate-mode options')
+        body_rate_mode_source = '--transition-start-rates-deg-s'
     try:
-        prescribed_velocity = initial_velocity = initial_rates = None
+        prescribed_velocity = initial_velocity = initial_rates = body_rates = illustrative_hub_offsets = None
         prescribed_start_angles = None
         if args.transition_kinematic is not None:
             prescribed_velocity = transition_vector(map(float, args.transition_kinematic.split(':')),
@@ -5056,6 +5150,18 @@ def main(argv=None):
             degrees_per_second = transition_vector(map(float, args.transition_start_rates_deg_s.split(':')),
                                                    '--transition-start-rates-deg-s')
             initial_rates = tuple(map(math.radians, degrees_per_second))
+        if args.transition_body_rates_deg_s is not None:
+            degrees_per_second = transition_vector(map(float, args.transition_body_rates_deg_s.split(':')),
+                                                   '--transition-body-rates-deg-s')
+            body_rates = tuple(map(math.radians, degrees_per_second))
+        if args.transition_demo_hub_offsets_m is not None:
+            offsets = args.transition_demo_hub_offsets_m.split(':')
+            if len(offsets) != 6:
+                raise ValueError('--transition-demo-hub-offsets-m requires LX:LY:LZ:RX:RY:RZ')
+            illustrative_hub_offsets = (
+                transition_vector(map(float, offsets[:3]), 'Left CG-to-hub offset'),
+                transition_vector(map(float, offsets[3:]), 'Right CG-to-hub offset'),
+            )
         if args.transition_start_height_m is not None:
             require_finite('--transition-start-height-m', args.transition_start_height_m, 0)
         if args.transition_start is not None:
@@ -5203,6 +5309,29 @@ def main(argv=None):
                 polar = load_report_polar()
             elif args.transition_flaps:
                 parser.error('--transition-flaps applies only to the NASA wing-pylon lookup')
+        if body_rate_mode is None and initial_rates is None:
+            print('\nPhase 2 body rates — Fixed assumes zero rates. Prescribed uses constant rates for rotor airflow.')
+            while True:
+                answer = input('Phase 2 body rate mode [fixed/prescribed, default fixed]: ').strip().lower()
+                if answer in ('', 'fixed', 'prescribed'):
+                    break
+                print('Please enter fixed or prescribed.')
+            body_rate_mode = answer or 'fixed'
+            body_rate_mode_source = ('Interactive Phase 2 body-rate prompt' if answer else
+                                     'Interactive Phase 2 body-rate prompt (default)')
+            if body_rate_mode == 'prescribed':
+                degrees_per_second = []
+                for axis, label in zip('pqr', ('roll', 'pitch', 'yaw')):
+                    value = ask_float(f'Phase 2 body {label} rate {axis} (deg/s)')
+                    while value is None:
+                        print(f'Enter a value for {axis}, including zero if applicable.')
+                        value = ask_float(f'Phase 2 body {label} rate {axis} (deg/s)')
+                    degrees_per_second.append(value)
+                body_rates = tuple(map(math.radians, degrees_per_second))
+    if body_rate_mode is None and initial_rates is None:
+        body_rate_mode, body_rate_mode_source = 'fixed', 'TMPE CLI default'
+    if illustrative_hub_offsets is not None and body_rate_mode != 'prescribed':
+        parser.error('--transition-demo-hub-offsets-m requires prescribed body-rate mode')
     cli_audit.update(phase2_mode_status='USER-PRESCRIBED', phase2_mode_source=mode_option)
 
     rotor_input_mode = None
@@ -5218,6 +5347,9 @@ def main(argv=None):
                                          prescribed_start_height_m=args.transition_start_height_m,
                                          prescribed_start_angles_deg=prescribed_start_angles,
                                          initial_velocity_mps=initial_velocity, initial_body_rates_rad_s=initial_rates,
+                                         body_rate_mode=body_rate_mode, body_rates_rad_s=body_rates,
+                                         body_rate_mode_source=body_rate_mode_source,
+                                         illustrative_hub_offsets_m=illustrative_hub_offsets,
                                          force_demonstration=force_demonstration,
                                          conversion_duration_s=args.conversion_duration)
     except ValueError as exc:
@@ -5229,7 +5361,7 @@ def main(argv=None):
     report_takeoff_summary(result, phase1_duration)
     report_timed_transition(transition, args.transition_audit, verbose=args.verbose)
     report_final_state(transition, result)
-    report_status_summary(result, transition, polar)
+    report_status_summary(result, transition, polar, verbose=args.verbose)
     if angle_pairs:
         report_transition(sample_nacelle_transition(result, angle_pairs))
     if args.verbose:

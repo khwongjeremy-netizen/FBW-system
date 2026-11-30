@@ -839,7 +839,7 @@ class CollectiveCLITests(unittest.TestCase):
 class DefaultCollectiveTests(unittest.TestCase):
     def run_default(self, collective_answers, phase2_answers, flight_duration='2'):
         output = io.StringIO()
-        answers = [''] * 5 + collective_answers + ['5', flight_duration] + phase2_answers
+        answers = [''] * 5 + collective_answers + ['5', flight_duration] + phase2_answers + ['']
         with tempfile.TemporaryDirectory() as directory:
             audit = Path(directory) / 'audit.csv'
             with patch('builtins.input', side_effect=answers) as prompts, contextlib.redirect_stdout(output):
@@ -852,8 +852,9 @@ class DefaultCollectiveTests(unittest.TestCase):
         text, prompts, rows = self.run_default(['maybe', 'yes', 'nan', 'inf', '21', '6', '6'],
                                                ['maybe', 'No'], flight_duration='.5')
         self.assertIn('Enable illustrative collective testing?', prompts.call_args_list[5].args[0])
-        self.assertEqual([call.args[0] for call in prompts.call_args_list[-2:]],
+        self.assertEqual([call.args[0] for call in prompts.call_args_list[-3:-1]],
                          ['Use strict physics for Phase 2? [y/n]: '] * 2)
+        self.assertIn('Phase 2 body rate mode', prompts.call_args_list[-1].args[0])
         self.assertEqual(text.count('Please answer yes or no.'), 2)
         self.assertIn('Rotor model — prototype-collective', text)
         self.assertIn('finite number', text)
@@ -867,6 +868,8 @@ class DefaultCollectiveTests(unittest.TestCase):
         self.assertNotIn('Phase 1 handoff — AIRBORNE | ILLUSTRATIVE / SOFTWARE FIXTURE', text)
         first, *_, final = rows
         self.assertEqual(first['phase2_mode_source'], 'Interactive Phase 2 prompt (No)')
+        self.assertEqual(first['body_rates_status'], 'ASSUMED')
+        self.assertEqual(tuple(float(first[f'body_{axis}_rad_s']) for axis in 'pqr'), (0, 0, 0))
         self.assertEqual(first['phase2_start_height_source'], 'PHASE 1 RETAINED STATE')
         self.assertEqual(first['phase2_start_velocity_source'], 'PHASE 1 RETAINED STATE')
         self.assertEqual(first['phase2_start_nacelle_source'], 'PRESCRIBED CONVERSION TARGET')
@@ -894,7 +897,7 @@ class DefaultCollectiveTests(unittest.TestCase):
     def test_decline_preserves_unavailable_aircraft_model(self):
         for answer in ('no', ''):
             text, prompts, rows = self.run_default([answer, '4', '6'], ['n'])
-            self.assertEqual(prompts.call_count, 11)
+            self.assertEqual(prompts.call_count, 12)
             self.assertIn('Rotor model — prototype-collective', text)
             for name in ('CT_reference', 'k_theta_per_deg', 'theta_reference_deg', 'reference_condition'):
                 self.assertIn(name, text)
@@ -915,7 +918,7 @@ class DefaultCollectiveTests(unittest.TestCase):
                 text, prompts, rows = self.run_default(['y', '6', '6'], ['Yes'])
             finally:
                 os.chdir(previous)
-        self.assertEqual(prompts.call_count, 11)
+        self.assertEqual(prompts.call_count, 12)
         self.assertIn('Interactive Phase 2 prompt (Yes)', text)
         self.assertIn('Phase 1 elapsed: 5 / 5 s', text)
         self.assertIn('Retained state — 9.809 m AGL', text)
@@ -1287,6 +1290,95 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertIsNone(final['total_body_fy_n'])
         self.assertEqual(final['roll_attitude_deg'], 5)
         self.assertEqual(final['roll_attitude_status'], 'USER-PRESCRIBED')
+
+    def test_fixed_body_rate_mode_uses_cg_airflow_without_hub_offsets(self):
+        result = self.transition(
+            prescribed_velocity_mps=(12, 3, 2), prescribed_start_height_m=20,
+            pitch_attitude_deg=4, body_rate_mode='fixed',
+        )
+        self.assertEqual(result['status'], 'PRESCRIBED')
+        for row in result['rows']:
+            self.assertEqual(row['body_rates_status'], 'ASSUMED')
+            self.assertEqual(tuple(row[f'body_{axis}_rad_s'] for axis in 'pqr'), (0, 0, 0))
+            self.assertEqual(row['hub_geometry_status'], 'UNAVAILABLE')
+            self.assertFalse(row.get('body_rate_geometry_blocker'))
+            for side in ('left', 'right'):
+                self.assertEqual(row[f'{side}_hub_velocity_status'], 'CALCULATED')
+                self.assertEqual(row[f'{side}_rotor_omega_effective_rad_s'], row[f'{side}_rotor_omega_rad_s'])
+                for axis in 'uvw':
+                    self.assertEqual(row[f'{side}_hub_{axis}_body_mps'], row[f'body_{axis}_mps'])
+
+    def test_prescribed_body_rates_apply_through_the_asymmetric_nacelle_schedule(self):
+        rates = (.1, .2, .3)
+        point = tmpe.XV15RotorOperatingPoint(565, 30000, 3000, -4000)
+        provider_inputs = tmpe.XV15RotorInputs(
+            'Synthetic asymmetric rotor fixture', body_velocity_mps=(5, 1, 2),
+            body_rates_rad_s=(0, 0, 0), lateral_mast_tilt_deg=12,
+            left=point, right=point, left_hub_offset_body_m=(2, -3, -1),
+            right_hub_offset_body_m=(3, 4, -2),
+            left_hub_offset_source='Left fixture arm', right_hub_offset_source='Right fixture arm',
+        )
+        result = tmpe.simulate_transition(
+            self.takeoff, self.aircraft, self.environment, self.polar, .2, .1, (60, 30),
+            prescribed_velocity_mps=(12, 3, 2), prescribed_start_height_m=20,
+            prescribed_start_angles_deg=(90, 0), roll_attitude_deg=5, pitch_attitude_deg=4,
+            body_rate_mode='prescribed', body_rates_rad_s=rates,
+            rotor_flow_provider=lambda state, environment: provider_inputs,
+        )
+        rows = result['rows']
+        self.assertEqual([row['phase2_time_s'] for row in rows], [0, .1, .2])
+        self.assertEqual([(row['left_nacelle_deg'], row['right_nacelle_deg']) for row in rows],
+                         [(90, 0), (75, 15), (60, 30)])
+        self.assertAlmostEqual(result['final_state'].forward_distance_m, 2.4)
+        self.assertAlmostEqual(result['final_state'].lateral_distance_m, .6)
+        self.assertAlmostEqual(result['final_state'].height_agl_m, 20.4)
+        for row in rows:
+            self.assertEqual(row['body_rates_status'], 'USER-PRESCRIBED')
+            self.assertEqual(tuple(row[f'body_{axis}_rad_s'] for axis in 'pqr'), rates)
+            self.assertEqual((row['roll_attitude_deg'], row['pitch_attitude_deg']), (5, 4))
+            for side, expected in (('left', (5.7, 1.7, 1.3)), ('right', (3.4, 2.1, 1.8))):
+                for axis, value in zip('uvw', expected):
+                    self.assertAlmostEqual(row[f'{side}_hub_{axis}_body_mps'], value)
+                self.assertIn('fixture arm', row[f'{side}_cg_to_hub_source'])
+
+        # CR-166536 A-16–A-20 with 12° cant. Local mast U/V/W, effective Ω and wind-mast p̂/q̂.
+        expected = (
+            ((5.7, -1.392565723184, 1.625041755344, 59.501688260991, -.002164115393, .001776685960),
+             (1.324051130604, 2.428351005013, -3.4, 59.264476402681, .005856606750, -.001647170648)),
+            ((5.748865679243, -1.392565723184, -1.442672557662, 59.407895825035, -.004685320981, .001172999221),
+             (2.846661915012, 2.428351005013, -2.282460807565, 59.125440738668, .006281991857, .000376805608)),
+        )
+        for row, expected_by_side in zip((rows[0], rows[-1]), expected):
+            for side, values in zip(('left', 'right'), expected_by_side):
+                fields = ('hub_u_mast_mps', 'hub_v_mast_mps', 'hub_w_mast_mps',
+                          'rotor_omega_effective_rad_s', 'wind_mast_p_hat', 'wind_mast_q_hat')
+                for field, value in zip(fields, values):
+                    self.assertAlmostEqual(row[f'{side}_{field}'], value, delta=1e-9)
+
+    def test_strict_prescribed_body_rates_require_complete_offsets_for_both_rotors(self):
+        incomplete_geometry = tmpe.XV15RotorInputs(
+            'Synthetic geometry fixture', body_velocity_mps=(5, 1, 2), lateral_mast_tilt_deg=1,
+            left_hub_offset_body_m=(2, -3, -1), right_hub_offset_body_m=(3, 4, None),
+            left_hub_offset_source='Left fixture arm', right_hub_offset_source='Right fixture arm',
+        )
+        for rates, provider in (
+            ((.1, .2, .3), None),
+            ((0, 0, 0), lambda state, environment: incomplete_geometry),
+        ):
+            with self.subTest(rates=rates):
+                result = self.transition(
+                    force_demonstration=False, initial_velocity_mps=(12, 3, 2), prescribed_start_height_m=20,
+                    pitch_attitude_deg=4, body_rate_mode='prescribed', body_rates_rad_s=rates,
+                    rotor_flow_provider=provider,
+                )
+                row, = result['rows']
+                self.assertEqual(row['body_rates_status'], 'USER-PRESCRIBED')
+                self.assertIn('CG-to-hub', row['body_rate_geometry_blocker'])
+                self.assertIn('CG-to-hub', row['blocker_cg'])
+                for side in ('left', 'right'):
+                    for frame in ('body', 'mast'):
+                        self.assertTrue(all(row[f'{side}_hub_{axis}_{frame}_mps'] is None for axis in 'uvw'))
+                    self.assertIsNone(row[f'mu_{side}'])
 
     def test_explicit_force_request_initial_state_is_evaluated_before_handoff_gate(self):
         takeoff = tmpe.simulate_takeoff(self.aircraft, self.environment, 1, .1, rotor_model='unsupported')
@@ -1861,6 +1953,34 @@ class TimedTransitionTests(unittest.TestCase):
         for key, expected in (('height_agl_m', 20.25), ('forward_distance_m', 6.25),
                               ('lateral_distance_m', .75), ('left_nacelle_deg', 35), ('right_nacelle_deg', 45)):
             self.assertAlmostEqual(float(final[key]), expected)
+
+    def test_cli_prescribed_body_rates_convert_degrees_and_are_audited_at_each_step(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            audit = Path(directory) / 'audit.csv'
+            flags = ['--rotor-model', 'prototype-fixed-ct', '--duration', '1', '--transition-duration', '.2',
+                     '--transition-force-demo', '--transition-start-height-m', '20',
+                     '--transition-start-velocity', '12:0:0', '--transition-pitch-deg', '0',
+                     '--transition-body-rate-mode', 'prescribed', '--transition-body-rates-deg-s', '6:-3:9',
+                     '--transition-demo-hub-offsets-m', '2:-3:-1:3:4:-2',
+                     '--transition-audit', str(audit)]
+            with patch('builtins.input', side_effect=[''] * 5), contextlib.redirect_stdout(output):
+                tmpe.main(flags)
+            with audit.open(newline='') as stream:
+                rows = list(csv.DictReader(stream))
+            report_files = {file.name for file in Path(directory).rglob('*.csv')}
+        self.assertEqual(report_files, {'audit.csv', 'stage2_checkpoints.csv', 'stage2_blockers.csv',
+                                        'stage2_rotors.csv', 'stage2_aero.csv'})
+        self.assertEqual([float(row['phase2_time_s']) for row in rows], [0, .1, .2])
+        for row in rows:
+            self.assertEqual(row['body_rates_status'], 'USER-PRESCRIBED')
+            for axis, value in zip('pqr', (6, -3, 9)):
+                self.assertAlmostEqual(float(row[f'body_{axis}_rad_s']), math.radians(value))
+            for side in ('left', 'right'):
+                self.assertIn('UNVERIFIED', row[f'{side}_cg_to_hub_status'])
+                self.assertTrue(row[f'{side}_hub_u_body_mps'])
+                self.assertTrue(row[f'{side}_hub_u_mast_mps'])
+        self.assertIn('USER-PRESCRIBED', output.getvalue())
 
     def test_legacy_demo_flags_bypass_phase2_prompt(self):
         for flag in ('--illustrative-transition', '--illustrative-rotor-flow'):

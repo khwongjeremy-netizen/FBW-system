@@ -71,10 +71,9 @@ Phase 1, and `--transition-start LEFT:RIGHT` can set the starting nacelle
 angles in degrees. In a force-based request, `--transition-start-velocity
 FORWARD:RIGHT:UP` supplies initial velocities. `--transition-pitch-deg`,
 `--transition-roll-deg`, and `--transition-heading-deg` prescribe fixed attitude
-and heading. `--transition-start-rates-deg-s P:Q:R` applies body rates to the
-first load evaluation. The prescribed velocity updates position during Phase 2
-with the nacelles fixed at their targets. Available forces remain diagnostic
-and missing fields stay blank.
+and heading. The prescribed velocity updates position during Phase 2 with the
+nacelles fixed at their targets. Available forces remain diagnostic and
+missing fields stay blank.
 `--trim-benchmark` runs the separate TR-1195-1 A-31 comparison. See the
 [data and assumptions ledger](PHASE2_DATA_AND_ASSUMPTIONS.md) for examples,
 normalizations and the outstanding evidence.
@@ -82,6 +81,55 @@ normalizations and the outstanding evidence.
 Use `--nacelle-schedule 90:90 45:45 0:0` to print additional untimed geometric
 samples. Python callers can opt into the two-stage timing with
 `simulate_transition(..., conversion_duration_s=12)`.
+
+## Phase 2 body rates
+
+The interactive Phase 2 setup offers fixed or prescribed body rates. When you
+specify the flight mode on the command line, body rates default to fixed unless
+you supply a rate option. The run summary shows the selected mode and its source.
+
+- **Fixed-rate** with `--transition-body-rate-mode fixed` applies the
+  fixed-attitude assumption `p = q = r = 0 rad/s`. The rotor flow uses CG
+  air-relative velocity at the hubs because the rotational correction is zero.
+  This calculation can proceed without CG-to-hub offsets. The nacelle schedule
+  still runs independently.
+- **Prescribed-rate** with `--transition-body-rate-mode prescribed` and
+  `--transition-body-rates-deg-s P:Q:R` applies constant user inputs in degrees
+  per second. `P`, `Q`, and `R` are right-handed body roll, pitch, and yaw rates
+  about forward, right, and down. TMPE converts them to rad/s and applies them
+  to both rotors at every evaluated step. Supplying the rate triple also selects
+  prescribed mode when the mode flag is omitted. For a negative `P`, use
+  `--transition-body-rates-deg-s=-1:2:3`.
+
+Prescribed rates correct airflow and leave aircraft attitude fixed. The model
+does not simulate rotational motion. Prescribed kinematic position still follows
+the supplied ground velocities. The planar force demonstration requires zero
+body rates. Both rate modes are unvalidated as XV-15 flight physics.
+
+The wide audit records rate inputs and their sources, along with body and mast
+hub velocities in m/s where available. Prescribed-rate hub calculations require
+complete, sourced, signed CG-to-hub offsets for both rotors. With the bundled
+inputs those offsets are unavailable. The audit identifies the geometry blocker
+and leaves the affected hub results blank. Strict runs can use sourced geometry
+through the Python rotor provider described below.
+
+For a demonstration, `--transition-demo-hub-offsets-m LX:LY:LZ:RX:RY:RZ`
+supplies constant forward/right/down CG-to-hub offsets in metres for the left
+and right rotors in prescribed-rate mode. The reports label this geometry
+illustrative and unverified. This command uses synthetic offsets to exercise the
+mirrored hub equations during prescribed kinematic flight.
+
+```sh
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' \
+  --rotor-model unsupported --duration 5 --transition-duration 10 \
+  --transition-kinematic 25:0:0 --transition-start-height-m 20 \
+  --transition-start 75:75 --transition-end 0:0 --transition-pitch-deg 0 \
+  --transition-body-rate-mode prescribed --transition-body-rates-deg-s=-1:2:3 \
+  --transition-demo-hub-offsets-m=0.5:-4:-1:0.5:4:-1
+```
+
+The legacy `--transition-start-rates-deg-s P:Q:R` continues to apply rates to
+the initial evaluation when used without the new rate options.
 
 ## NASA CR-166536 wing-pylon coefficients
 
@@ -149,18 +197,18 @@ stall and approximations above stall (pp. 26–27).
   full ambient relative wind with prescribed pitch and roll, including lateral
   flow. It reports the available CG translation projected along each mast
   axis even when a full hub rate correction is unavailable.
-  The built-in input uses explicitly assumed zero body rates unless supplied.
   [NASA CR-166535, Appendix I, p. I-2](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166535_881.pdf)
 - **CG-to-hub geometry.** The `hub_left_*` and `hub_right_*` fields in
   `geometry.xml` describe the conversion tilt-axis centerline in the
   aircraft datum. The same file's `candidate_cg_*` fields are unverified,
-  and `mass.xml` gives the nominal CG fuselage station. Nonzero-rate hub
+  and `mass.xml` gives the nominal CG fuselage station. Prescribed-rate hub
   velocities require left and right hub-center offsets from the same
   aircraft CG in meters, using forward/right/down body axes at the current
   mast angles. The NASA shaft-pivot construction also works when matched
   CG and shaft-pivot station, butt line and waterline coordinates and the
   shaft-pivot-to-hub mast length are available. The built-in model leaves
-  the offsets blank. The rate terms vanish at the assumed zero rates.
+  these offsets blank. Fixed-rate airflow uses the zero-rate equations without
+  these offsets.
 - **Illustrative rotor flow.** `--illustrative-rotor-flow` opts into a
   zero in-plane force assumption of `H = Y = 0` on each rotor. The
   correction, lookup, and resulting loads are labeled
@@ -201,10 +249,10 @@ call behavior, including legacy Phase 1 handoff and axial fixture use.
 The simplified run holds the `rotor.xml` design hover speed of 565 rpm
 through Phase 2 and labels it `XML-SOURCED / HELD FIXED`. `Omega` is the
 shaft speed in rad/s. Appendix A p. A-16 uses body rates and each rotor's
-mast angle to obtain effective speed `Omega_prime`. An omitted body-rate
-input uses the explicitly assumed fixed-attitude zero rates. The hub transform on
-pp. A-18–A-19 applies the left and right signs in their local frames. With
-nonzero rates, the hub velocity also requires a sourced CG-to-hub offset.
+mast angle to obtain effective speed `Omega_prime`. Fixed-rate airflow gives
+`Omega_prime = Omega`. The hub transform on pp. A-18–A-19 applies the left
+and right signs in their local frames. Prescribed-rate hub velocities require
+sourced signed CG-to-hub offsets for both rotors.
 [NASA CR-166536, Appendix A](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=166)
 
 The effective tip speed `Omega_prime * R` normalizes wind-mast rates,
