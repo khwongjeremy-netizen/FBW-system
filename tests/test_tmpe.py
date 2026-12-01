@@ -837,9 +837,11 @@ class CollectiveCLITests(unittest.TestCase):
 
 
 class DefaultCollectiveTests(unittest.TestCase):
-    def run_default(self, collective_answers, phase2_answers, flight_duration='2', airflow_answers=('',)):
+    def run_default(self, collective_answers, phase2_answers, flight_duration='2', airflow_answers=('',),
+                    pitch_answers=('',)):
         output = io.StringIO()
-        answers = [''] * 5 + collective_answers + ['5', flight_duration] + phase2_answers + ['', *airflow_answers]
+        answers = ([''] * 5 + collective_answers + ['5', flight_duration] + phase2_answers +
+                   ['', *airflow_answers, *pitch_answers])
         with tempfile.TemporaryDirectory() as directory:
             audit = Path(directory) / 'audit.csv'
             with patch('builtins.input', side_effect=answers) as prompts, contextlib.redirect_stdout(output):
@@ -852,10 +854,11 @@ class DefaultCollectiveTests(unittest.TestCase):
         text, prompts, rows = self.run_default(['maybe', 'yes', 'nan', 'inf', '21', '6', '6'],
                                                ['maybe', 'No'], flight_duration='.5')
         self.assertIn('Enable illustrative collective testing?', prompts.call_args_list[5].args[0])
-        self.assertEqual([call.args[0] for call in prompts.call_args_list[-4:-2]],
+        self.assertEqual([call.args[0] for call in prompts.call_args_list[-5:-3]],
                          ['Use strict physics for Phase 2? [y/n]: '] * 2)
-        self.assertIn('Phase 2 body rate mode', prompts.call_args_list[-2].args[0])
-        self.assertIn('calculate/skip', prompts.call_args_list[-1].args[0])
+        self.assertIn('Phase 2 body rate mode', prompts.call_args_list[-3].args[0])
+        self.assertIn('calculate/skip', prompts.call_args_list[-2].args[0])
+        self.assertIn('pitch mode', prompts.call_args_list[-1].args[0].lower())
         self.assertEqual(text.count('Please answer yes or no.'), 2)
         self.assertIn('Rotor model — prototype-collective', text)
         self.assertIn('finite number', text)
@@ -870,6 +873,7 @@ class DefaultCollectiveTests(unittest.TestCase):
         first, *_, final = rows
         self.assertEqual(first['phase2_mode_source'], 'Interactive Phase 2 prompt (No)')
         self.assertEqual(first['body_velocity_mode'], 'CALCULATE')
+        self.assertEqual(first['pitch_mode'], 'OFF')
         self.assertEqual(first['body_rates_status'], 'ASSUMED')
         self.assertEqual(tuple(float(first[f'body_{axis}_rad_s']) for axis in 'pqr'), (0, 0, 0))
         self.assertEqual(first['phase2_start_height_source'], 'PHASE 1 RETAINED STATE')
@@ -899,7 +903,7 @@ class DefaultCollectiveTests(unittest.TestCase):
     def test_decline_preserves_unavailable_aircraft_model(self):
         for answer in ('no', ''):
             text, prompts, rows = self.run_default([answer, '4', '6'], ['n'])
-            self.assertEqual(prompts.call_count, 13)
+            self.assertEqual(prompts.call_count, 14)
             self.assertIn('Rotor model — prototype-collective', text)
             for name in ('CT_reference', 'k_theta_per_deg', 'theta_reference_deg', 'reference_condition'):
                 self.assertIn(name, text)
@@ -913,10 +917,19 @@ class DefaultCollectiveTests(unittest.TestCase):
 
     def test_interactive_body_velocity_skip_accepts_case_insensitive_choice(self):
         output, prompts, rows = self.run_default(['yes', '6', '6'], ['no'], '.1', ('unknown', 'SKIP'))
-        self.assertTrue(all('calculate/skip' in call.args[0] for call in prompts.call_args_list[-2:]))
+        self.assertTrue(all('calculate/skip' in call.args[0] for call in prompts.call_args_list[-3:-1]))
         self.assertIn('SKIP', output)
         self.assertEqual({row['body_velocity_mode'] for row in rows}, {'SKIP'})
         self.assertEqual({row['body_velocity_status'] for row in rows}, {'UNAVAILABLE'})
+
+    def test_interactive_pitch_mode_reprompts_and_applies_fixed_test_value(self):
+        output, prompts, rows = self.run_default(
+            ['yes', '6', '6'], ['no'], '.1', pitch_answers=('unknown', 'FIXED-TEST', '6'),
+        )
+        self.assertTrue(all('pitch mode' in call.args[0].lower() for call in prompts.call_args_list[-3:-1]))
+        self.assertIn('FIXED TEST VALUE', output)
+        self.assertEqual({row['pitch_mode'] for row in rows}, {'FIXED TEST VALUE'})
+        self.assertEqual({float(row['pitch_attitude_deg']) for row in rows}, {6})
 
     def test_fixture_resolves_independently_of_working_directory(self):
         import os
@@ -927,7 +940,7 @@ class DefaultCollectiveTests(unittest.TestCase):
                 text, prompts, rows = self.run_default(['y', '6', '6'], ['Yes'])
             finally:
                 os.chdir(previous)
-        self.assertEqual(prompts.call_count, 13)
+        self.assertEqual(prompts.call_count, 14)
         self.assertIn('Interactive Phase 2 prompt (Yes)', text)
         self.assertIn('Phase 1 elapsed: 5 / 5 s', text)
         self.assertIn('Retained state — 9.809 m AGL', text)
@@ -1248,6 +1261,133 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertEqual(transition['first_blocker'], 'Phase 2 pitch attitude (--transition-pitch-deg)')
         self.assertEqual(first['phase2_motion_mode'], 'NOT ADVANCED')
         self.assertEqual(first['trajectory_status'], 'PHASE 1 RETAINED STATE')
+
+    def test_user_pitch_mode_preserves_legacy_pitch_input_and_airflow(self):
+        start = dict(prescribed_velocity_mps=(12, 3, 2), prescribed_start_height_m=20)
+        legacy = self.transition(pitch_attitude_deg=-6, **start)
+        explicit = self.transition(pitch_mode='user', pitch_attitude_deg=-6, **start)
+        for legacy_row, explicit_row in zip(legacy['rows'], explicit['rows']):
+            self.assertEqual(legacy_row['pitch_mode'], 'USER')
+            self.assertEqual(explicit_row['pitch_mode'], 'USER')
+            self.assertEqual(explicit_row['pitch_attitude_status'], 'USER-PRESCRIBED')
+            self.assertEqual(explicit_row['pitch_attitude_deg'], -6)
+            for key in ('pitch_attitude_deg', 'body_u_mps', 'body_v_mps', 'body_w_mps', 'fuselage_alpha_rad'):
+                self.assertEqual(explicit_row[key], legacy_row[key])
+
+    def test_fixed_test_pitch_is_illustrative_and_independent_of_trajectory(self):
+        start = dict(prescribed_velocity_mps=(12, 3, 2), prescribed_start_height_m=20)
+        fixed = self.transition(pitch_mode='fixed-test', fixed_test_pitch_deg=6, **start)
+        off = self.transition(pitch_mode='off', **start)
+        self.assertEqual(fixed['elapsed_s'], .2)
+        self.assertEqual(fixed['final_state'].height_agl_m, off['final_state'].height_agl_m)
+        self.assertEqual(fixed['final_state'].forward_distance_m, off['final_state'].forward_distance_m)
+        for fixed_row, off_row in zip(fixed['rows'], off['rows']):
+            self.assertEqual(fixed_row['pitch_mode'], 'FIXED TEST VALUE')
+            self.assertEqual(fixed_row['pitch_attitude_deg'], 6)
+            self.assertEqual(fixed_row['pitch_attitude_status'], 'FIXED TEST VALUE / SOFTWARE ASSUMPTION')
+            self.assertEqual(fixed_row['body_velocity_status'], 'CALCULATED')
+            self.assertEqual(off_row['pitch_mode'], 'OFF')
+            self.assertEqual(off_row['pitch_attitude_status'], 'UNAVAILABLE')
+            self.assertTrue(off_row['pitch_attitude_reason'])
+            for key in ('pitch_attitude_deg', 'body_u_mps', 'body_w_mps', 'fuselage_alpha_rad', 'wing_alpha_rad'):
+                self.assertIsNone(off_row[key], msg=key)
+
+    def test_explicit_pitch_off_disables_aoa_dependent_user_polar_only(self):
+        start = dict(initial_velocity_mps=(12, 0, 0), prescribed_start_height_m=20,
+                     force_demonstration=True, pitch_mode='off')
+        user_polar = tmpe.TransitionPolar(((-180, .5, .1), (180, .5, .1)), 'Test table', 'USER-SUPPLIED / UNVALIDATED')
+        with_polar = tmpe.simulate_transition(self.takeoff, self.aircraft, self.environment, user_polar,
+                                             .2, .1, (90, 90), **start)
+        self.assertEqual(with_polar['elapsed_s'], 0)
+        blocked_row, = with_polar['rows']
+        self.assertIsNone(blocked_row['wing_alpha_rad'])
+        self.assertIsNone(blocked_row['wing_alpha_deg'])
+        self.assertIsNone(blocked_row['lift_n'])
+        self.assertIsNone(blocked_row['drag_n'])
+
+        constant_coefficients = tmpe.simulate_transition(self.takeoff, self.aircraft, self.environment, None,
+                                                         .2, .1, (90, 90), **start)
+        self.assertEqual(constant_coefficients['elapsed_s'], .2)
+        self.assertGreater(constant_coefficients['rows'][0]['lift_n'], 0)
+        self.assertGreater(constant_coefficients['rows'][0]['drag_n'], 0)
+
+    def test_fixed_test_pitch_cannot_substitute_for_missing_rotor_forces(self):
+        result = self.transition(initial_velocity_mps=(12, 0, 0), prescribed_start_height_m=20,
+                                 force_demonstration=True, illustrative_rotor_flow=True,
+                                 pitch_mode='fixed-test', fixed_test_pitch_deg=6)
+        self.assertEqual(result['elapsed_s'], 0)
+        row, = result['rows']
+        self.assertEqual(row['pitch_attitude_deg'], 6)
+        self.assertEqual(row['body_velocity_status'], 'CALCULATED')
+        self.assertIn('CG body air-relative U, V, W', row['pitch_enabled_quantities'])
+        self.assertIn('Left λᵢ', row['blocker_induced_inflow'])
+        self.assertIn('Left H/Y', row['blocker_in_plane_forces'])
+        for key in ('left_rotor_h_n', 'left_rotor_y_n', 'right_rotor_h_n', 'right_rotor_y_n', 'net_up_n'):
+            self.assertIsNone(row[key], msg=key)
+
+    def test_nasa_trim_projection_uses_current_airspeed_and_nacelles(self):
+        chart_calls = []
+
+        def chart_lookup(airspeed_kt, nacelle_deg):
+            chart_calls.append((airspeed_kt, nacelle_deg))
+            return nacelle_deg / 30, ''
+
+        self.environment.winddirection = 90
+        with patch.dict(tmpe.XV15_TRIM_PITCH, estimate_trim_pitch=chart_lookup):
+            result = tmpe.simulate_transition(
+                self.takeoff, self.aircraft, self.environment, self.polar, .2, .1, (60, 60),
+                prescribed_start_angles_deg=(90, 90), prescribed_velocity_mps=(40, 1, 2),
+                prescribed_start_height_m=20, pitch_mode='nasa-trim',
+            )
+        expected_airspeed = math.hypot(40, 6, 2) * 3600 / 1852
+        self.assertEqual([angle for _, angle in chart_calls], [90, 75, 60])
+        self.assertEqual([row['pitch_attitude_deg'] for row in result['rows']], [3, 2.5, 2])
+        for (airspeed, _), row in zip(chart_calls, result['rows']):
+            self.assertAlmostEqual(airspeed, expected_airspeed)
+            self.assertEqual(row['pitch_attitude_status'], 'APPROXIMATE STEADY-TRIM ESTIMATE — NOT DYNAMIC PITCH')
+            pitch = math.radians(row['pitch_attitude_deg'])
+            self.assertAlmostEqual(row['body_u_mps'], 40 * math.cos(pitch) + 2 * math.sin(pitch))
+            self.assertAlmostEqual(row['body_v_mps'], 6)
+            self.assertAlmostEqual(row['body_w_mps'], 40 * math.sin(pitch) - 2 * math.cos(pitch))
+            self.assertIsNone(row['left_in_plane_induced_inflow'])
+
+    def test_nasa_trim_chart_interpolates_only_between_supported_curves(self):
+        lookup = tmpe.XV15_TRIM_PITCH['estimate_trim_pitch']
+        for speed, nacelle, approximate_pitch in ((80, 75, 3.3), (80, 90, -8.7), (100, 0, 11.6)):
+            with self.subTest(speed=speed, nacelle=nacelle):
+                pitch, reason = lookup(speed, nacelle)
+                self.assertEqual(reason, '')
+                self.assertAlmostEqual(pitch, approximate_pitch, delta=.8)
+        midpoint, reason = lookup(100, 67.5)
+        self.assertEqual(reason, '')
+        self.assertAlmostEqual(midpoint, (lookup(100, 60)[0] + lookup(100, 75)[0]) / 2)
+        for speed, nacelle in ((80, 0), (200, 75), (150, 67.5)):
+            with self.subTest(speed=speed, nacelle=nacelle):
+                pitch, reason = lookup(speed, nacelle)
+                self.assertIsNone(pitch)
+                self.assertTrue(reason)
+
+    def test_nasa_trim_pitch_leaves_out_of_domain_conditions_unavailable(self):
+        for angles, velocity, reason in (
+            ((75, 60), (50, 0, 0), 'common left/right nacelle angle'),
+            ((75, 75), (300, 0, 0), 'airspeed'),
+            ((75, 75), (-50, 0, 0), 'backward'),
+        ):
+            with self.subTest(angles=angles, velocity=velocity):
+                result = tmpe.simulate_transition(
+                    self.takeoff, self.aircraft, self.environment, self.polar, .2, .1, angles,
+                    prescribed_start_angles_deg=angles, prescribed_velocity_mps=velocity,
+                    prescribed_start_height_m=20, pitch_mode='nasa-trim',
+                )
+                self.assertEqual(result['elapsed_s'], .2)
+                self.assertEqual(result['status'], 'PRESCRIBED')
+                for row in result['rows']:
+                    self.assertEqual(row['pitch_mode'], 'NASA TRIM ESTIMATE')
+                    self.assertEqual(row['pitch_attitude_status'], 'UNAVAILABLE')
+                    self.assertIn(reason, row['pitch_attitude_reason'].lower())
+                    for key in ('pitch_attitude_deg', 'body_u_mps', 'body_w_mps', 'fuselage_alpha_rad',
+                                'mu_left', 'left_in_plane_induced_inflow', 'left_rotor_h_n', 'left_rotor_y_n'):
+                        self.assertIsNone(row[key], msg=key)
 
     def test_strict_rejects_fixture_handoff_and_reports_independent_blockers(self):
         takeoff = tmpe.simulate_takeoff(self.aircraft, self.environment, 5, .1,
@@ -2084,6 +2224,35 @@ class TimedTransitionTests(unittest.TestCase):
         summary, _ = output.getvalue().split('PHASE 1 — HELICOPTER TAKEOFF', 1)
         self.assertIn('SKIP', summary)
         self.assertIn('Force-based advancement is blocked', output.getvalue())
+
+    def test_cli_fixed_test_pitch_records_selection_and_rejects_invalid_inputs(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            audit = Path(directory) / 'audit.csv'
+            flags = ['--rotor-model', 'unsupported', '--duration', '1', '--transition-duration', '.2',
+                     '--transition-kinematic', '12:0:0', '--transition-start-height-m', '20',
+                     '--transition-pitch-mode', 'fixed-test', '--transition-fixed-test-pitch-deg', '-2',
+                     '--transition-audit', str(audit)]
+            with patch('builtins.input', side_effect=[''] * 5) as prompts, contextlib.redirect_stdout(output):
+                tmpe.main(flags)
+            self.assertEqual(prompts.call_count, 5)
+            with audit.open(newline='') as stream:
+                rows = list(csv.DictReader(stream))
+            with (Path(directory) / 'audit_reports' / 'stage2_checkpoints.csv').open(newline='') as stream:
+                checkpoint = next(csv.DictReader(stream))
+        self.assertEqual({row['pitch_mode'] for row in rows}, {'FIXED TEST VALUE'})
+        self.assertEqual({float(row['pitch_attitude_deg']) for row in rows}, {-2})
+        self.assertEqual(checkpoint['pitch_mode'], 'FIXED TEST VALUE')
+        summary, _ = output.getvalue().split('PHASE 1 — HELICOPTER TAKEOFF', 1)
+        self.assertIn('FIXED TEST VALUE', summary)
+
+        for flags in (['--transition-pitch-mode', 'fixed-test'],
+                      ['--transition-pitch-mode', 'fixed-test', '--transition-fixed-test-pitch-deg', 'nan'],
+                      ['--transition-pitch-mode', 'off', '--transition-pitch-deg', '3']):
+            with (self.subTest(flags=flags), patch('builtins.input') as prompts,
+                  contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                tmpe.main(flags)
+            prompts.assert_not_called()
 
     def test_cli_prescribed_body_rates_convert_degrees_and_are_audited_at_each_step(self):
         output = io.StringIO()

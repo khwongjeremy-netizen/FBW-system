@@ -59,10 +59,10 @@ CSV label the inherited state and distinguish held, assumed and unavailable
 loads. The trajectory is for software testing and XV-15 performance remains
 unvalidated.
 The legacy `--illustrative-transition` flag selects the software-test wing
-coefficients. In CALCULATE mode, `--illustrative-rotor-flow` selects the
-NASA coefficient path with explicit `H = Y = 0` per rotor. Any use of
-those assumptions is visible in the reports. The NASA lookup still requires
-valid table coverage.
+coefficients. The `--illustrative-rotor-flow` legacy fixture assumes
+`H = Y = 0` per rotor when using USER pitch and CALCULATE airflow. Its
+assumptions are visible in the reports. The NASA lookup still requires valid
+table coverage.
 
 For the full-duration prescribed demonstration, supply constant velocities
 with `--transition-kinematic FORWARD:RIGHT:UP` (m/s). The existing two-component
@@ -83,6 +83,38 @@ Use `--nacelle-schedule 90:90 45:45 0:0` to print additional untimed geometric
 samples. Python callers can opt into the two-stage timing with
 `simulate_transition(..., conversion_duration_s=12)`.
 
+## Phase 2 pitch modes
+
+Select a mode with `--transition-pitch-mode`. When the flight mode is chosen
+interactively and no pitch options are supplied, the prompt defaults to OFF.
+Both numeric options are in degrees with nose-up positive.
+
+| Mode | Input and effect |
+| --- | --- |
+| `user` | `--transition-pitch-deg DEG` supplies the pitch at every step. The existing pitch flag by itself selects USER. |
+| `nasa-trim` | Opts in to the steady-level HTR XV-15 trim chart. The lookup uses the magnitude of the wind-subtracted aircraft velocity and the common left/right nacelle angle at each evaluated step. |
+| `fixed-test` | `--transition-fixed-test-pitch-deg DEG` supplies a constant pitch for software tests. Results label that pitch as a software assumption. |
+| `off` | Leaves pitch unavailable and blocks pitch-dependent airflow and AoA. Prescribed motion and the constant-coefficient planar demonstration can still run. The legacy user-polar fixture retains its labeled level-pitch approximation when pitch options are omitted entirely. |
+
+With CALCULATE airflow, an available pitch enables the body-axis projection
+and fuselage angle of attack. In the heading plane, fuselage AoA is pitch
+minus the air-relative flight-path angle. The spatial path uses `atan2(W,U)`
+in body axes. Hub and mast flow still need applicable rate, geometry and rotor
+speed inputs. The blocker report lists these separately from rotor-induced
+inflow and H/Y. The existing wide audit and checkpoints record pitch values,
+sources, and availability. See the [pitch evidence and limits](PHASE2_DATA_AND_ASSUMPTIONS.md#phase-2-pitch-evidence).
+
+For a prescribed chart check at approximately 80 kt with nacelles at 75°,
+enter 0 m/s wind when prompted. The existing output includes external-flow
+diagnostics and leaves unsupported rotor and aircraft loads blank.
+
+```sh
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' \
+  --rotor-model unsupported --duration 5 --transition-duration 2 \
+  --transition-kinematic 41.16:0:0 --transition-start-height-m 20 \
+  --transition-start 75:75 --transition-end 75:75 --transition-pitch-mode nasa-trim
+```
+
 ## Phase 2 body-axis air-relative velocity
 
 Use `--transition-body-velocity-mode calculate` or
@@ -94,11 +126,11 @@ shows the selection.
 
 - **CALCULATE** subtracts ambient wind velocity from the aircraft's
   ground-relative velocity in heading-level forward/right/down axes. It
-  rotates the result through the prescribed pitch and roll to obtain
+  rotates the result through the selected pitch and roll to obtain
   aircraft air-relative `U`, `V`, and `W` in body forward/right/down axes
   in m/s. Heading defaults to north, omitted roll is treated as level for
-  this projection, and the wind input is horizontal. Supply
-  `--transition-pitch-deg` for the full projection. The wide audit records
+  this projection, and the wind input is horizontal. Select a mode with
+  an available pitch for the full projection. The wide audit records
   the separate aircraft, wind, and relative velocity inputs, the attitude
   and projection assumptions, and the body-axis results. [NASA CR-166536,
   p. A-7](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=75)
@@ -125,8 +157,8 @@ The interactive Phase 2 setup offers fixed or prescribed body rates. When you
 specify the flight mode on the command line, body rates default to fixed unless
 you supply a rate option. The run summary shows the selected mode and its source.
 
-- **Fixed-rate** with `--transition-body-rate-mode fixed` applies the
-  fixed-attitude assumption `p = q = r = 0 rad/s`. The rotor flow uses CG
+- **Fixed-rate** with `--transition-body-rate-mode fixed` applies
+  `p = q = r = 0 rad/s` for the airflow calculation. The rotor flow uses CG
   air-relative velocity at the hubs because the rotational correction is zero.
   This calculation can proceed without CG-to-hub offsets. The nacelle schedule
   still runs independently.
@@ -138,8 +170,8 @@ you supply a rate option. The run summary shows the selected mode and its source
   prescribed mode when the mode flag is omitted. For a negative `P`, use
   `--transition-body-rates-deg-s=-1:2:3`.
 
-Prescribed rates correct airflow in CALCULATE mode and leave aircraft attitude
-fixed. Prescribed kinematic position still follows the supplied ground
+Prescribed rates correct airflow in CALCULATE mode. The selected attitude is
+independent of those rates. Prescribed kinematic position still follows the supplied ground
 velocities. The planar force demonstration requires zero legacy initial
 motion rates and permits constant prescribed rates as airflow inputs.
 Both rate modes are unvalidated as XV-15 flight physics.

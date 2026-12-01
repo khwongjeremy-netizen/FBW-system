@@ -48,6 +48,53 @@ python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' \
   --transition-start 75:75 --transition-end 0:0 --transition-pitch-deg 0
 ```
 
+## Phase 2 pitch evidence
+
+NASA D210-11360-1 §3.6.1.1 presents computed steady-level trim for the HTR
+XV-15 study. Figure 3.6.3 uses aft CG, standard sea-level conditions, a gross
+mass of 6,154 kg (13,568 lb), and 40° flaps. The computations used the study's
+longitudinal-stick cyclic blade-load minimization schedule. The chart and
+TMPE both use `i_N = 0°` for forward nacelles and `i_N = 90°` for up nacelles.
+The rotor equations separately use mast angle `β_m = 90° − i_N`. This
+feasibility study used the Boeing hingeless-rotor configuration. [Study record](https://ntrs.nasa.gov/citations/19800009766) · [Steady-level transition §3.6.1.1](https://ntrs.nasa.gov/api/citations/19800009766/downloads/19800009766.pdf#page=270) · [Figure 3.6.3, printed p. 248](https://ntrs.nasa.gov/api/citations/19800009766/downloads/19800009766.pdf#page=271) · [Nacelle convention §3.2.2, printed p. 164](https://ntrs.nasa.gov/api/citations/19800009766/downloads/19800009766.pdf#page=187)
+
+NASA TRIM ESTIMATE uses the current wind-subtracted aircraft speed in knots
+and the common left/right nacelle angle without a configuration correction.
+Asymmetric nacelles and backward air-relative motion are outside the lookup.
+The wide audit keeps the requested chart inputs and the exact reason for an
+unavailable result. A returned value is labeled **APPROXIMATE STEADY-TRIM
+ESTIMATE — NOT DYNAMIC PITCH**. The source conditions describe the study, and
+the estimate is illustrative when applied to a different loading, atmosphere,
+flap setting, or nonsteady motion. The separate TR-1195-1 A-31 trim printout
+remains one cross-check at its stated operating point.
+
+The [digitized points](../MY_physics_engine/xv15_transition_trim_pitch.py)
+come from the plotted marker centers on the NASA PDF scan. Grid lines on the
+airspeed and pitch axes establish the pixel-to-unit scales. Readings are
+rounded to 1 kt and 0.5°, with estimated chart-reading uncertainty of
+±1.5 kt and ±0.5°. TMPE interpolates
+linearly between points on a single curve. For an intermediate nacelle
+angle it interpolates between the two adjacent curves only where both
+cover the requested speed. The reported reading error describes scan
+precision. Configuration differences and interpolation add separate
+uncertainty.
+
+For measured comparison, use USER mode with `--transition-pitch-deg` for an
+individual measured point aligned with its airspeed, wind, roll, and nacelle
+angles. Comparing a full maneuver requires a time-aligned attitude history
+and a history input to replace the current per-step pitch selection. Use the
+same nose-up-positive convention and record sensor, aircraft, and scenario
+provenance with the history.
+
+The pitch modes supply attitude for external airflow and AoA. They provide
+neither installed rotor thrust nor an induced operating state. Phase 2
+continues to accept sourced per-rotor `λᵢ` and calculates induced velocity
+and total inflow when their remaining inputs are available. The Fig. A1-3
+iterator remains reserved for software comparisons. H/Y still require
+matched thrust and flow, blade pitch and drag terms, operating cyclic and
+flapping, and verified coefficients such as `C₁R/L` for H-bar. The existing
+audit separates the missing inputs for hub flow, induced inflow, and H/Y.
+
 ## Defaults, prescribed inputs, and fixtures
 
 | Class and value | Effect | Supply or validate |
@@ -66,7 +113,7 @@ python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' \
 | XML radius `3.81 m`, design gross `13,000 lb`, design hover RPM `565` held through Phase 2 | Supplies disk size, mass, and external-flow normalization. Holding the cited design RPM is a scenario choice. | Check the installed rotor geometry, gross mass, and per-rotor measured RPM for the load case. Python callers can supply individual RPM with source metadata. |
 | GTRS rotor cant `1°`, GTRS deck constants, standard `g = 9.80665 m/s²` | Defines mirrored mast axes, compatible blade terms and gravity. | Check aircraft configuration against CR-166535 Appendix I. Supply matched operating values through the Python provider. |
 | Illustrative `C_T = 0.0102` fixed fixture, synthetic collective fit, or a user CT override | Produces a Phase 1 axial-only force and a held load in the explicitly illustrative paths that consume it. | Supply a traceable installed per-rotor thrust or a validated law with matched controls, RPM and inflow. |
-| Illustrative `C_L = 0.50`, `C_D = 0.08` or a user polar | Scales aerodynamic loads using the `geometry.xml` area of `169 ft²`. The supplied-polar path uses `3°` XML wing incidence and falls back to level attitude when pitch is omitted. | Prescribe pitch and supply a measured polar with matching configuration, conditions and source. Use `--polar-source` to record attribution. |
+| Illustrative `C_L = 0.50`, `C_D = 0.08` or a user polar | Scales aerodynamic loads using the `geometry.xml` area of `169 ft²`. The supplied-polar path uses `3°` XML wing incidence. When pitch options are omitted, the legacy user-polar approximation uses level pitch only within that formula. Explicit OFF leaves its AoA unavailable. | Prescribe pitch and supply a measured polar with matching configuration, conditions and source. Use `--polar-source` to record attribution. |
 | Illustrative `H = Y = 0`, full `181 ft²` NASA wing-pylon area in the force demonstration | Allows the optional rotor-flow demonstration to evaluate rotor-resultant and wing terms in its limited balance without a wake footprint. | Provide measured or source-derived mast forces, immersed areas and other required loads through sourced operating inputs. |
 | Unavailable operating terms | Induced flow, wake effects, rotor forces or moments, airframe loads and inertia remain blank wherever their specific dependencies are unresolved. | See the subsystem blockers and exact references below. |
 
