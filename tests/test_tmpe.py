@@ -837,9 +837,9 @@ class CollectiveCLITests(unittest.TestCase):
 
 
 class DefaultCollectiveTests(unittest.TestCase):
-    def run_default(self, collective_answers, phase2_answers, flight_duration='2'):
+    def run_default(self, collective_answers, phase2_answers, flight_duration='2', airflow_answers=('',)):
         output = io.StringIO()
-        answers = [''] * 5 + collective_answers + ['5', flight_duration] + phase2_answers + ['']
+        answers = [''] * 5 + collective_answers + ['5', flight_duration] + phase2_answers + ['', *airflow_answers]
         with tempfile.TemporaryDirectory() as directory:
             audit = Path(directory) / 'audit.csv'
             with patch('builtins.input', side_effect=answers) as prompts, contextlib.redirect_stdout(output):
@@ -852,9 +852,10 @@ class DefaultCollectiveTests(unittest.TestCase):
         text, prompts, rows = self.run_default(['maybe', 'yes', 'nan', 'inf', '21', '6', '6'],
                                                ['maybe', 'No'], flight_duration='.5')
         self.assertIn('Enable illustrative collective testing?', prompts.call_args_list[5].args[0])
-        self.assertEqual([call.args[0] for call in prompts.call_args_list[-3:-1]],
+        self.assertEqual([call.args[0] for call in prompts.call_args_list[-4:-2]],
                          ['Use strict physics for Phase 2? [y/n]: '] * 2)
-        self.assertIn('Phase 2 body rate mode', prompts.call_args_list[-1].args[0])
+        self.assertIn('Phase 2 body rate mode', prompts.call_args_list[-2].args[0])
+        self.assertIn('calculate/skip', prompts.call_args_list[-1].args[0])
         self.assertEqual(text.count('Please answer yes or no.'), 2)
         self.assertIn('Rotor model — prototype-collective', text)
         self.assertIn('finite number', text)
@@ -868,6 +869,7 @@ class DefaultCollectiveTests(unittest.TestCase):
         self.assertNotIn('Phase 1 handoff — AIRBORNE | ILLUSTRATIVE / SOFTWARE FIXTURE', text)
         first, *_, final = rows
         self.assertEqual(first['phase2_mode_source'], 'Interactive Phase 2 prompt (No)')
+        self.assertEqual(first['body_velocity_mode'], 'CALCULATE')
         self.assertEqual(first['body_rates_status'], 'ASSUMED')
         self.assertEqual(tuple(float(first[f'body_{axis}_rad_s']) for axis in 'pqr'), (0, 0, 0))
         self.assertEqual(first['phase2_start_height_source'], 'PHASE 1 RETAINED STATE')
@@ -897,7 +899,7 @@ class DefaultCollectiveTests(unittest.TestCase):
     def test_decline_preserves_unavailable_aircraft_model(self):
         for answer in ('no', ''):
             text, prompts, rows = self.run_default([answer, '4', '6'], ['n'])
-            self.assertEqual(prompts.call_count, 12)
+            self.assertEqual(prompts.call_count, 13)
             self.assertIn('Rotor model — prototype-collective', text)
             for name in ('CT_reference', 'k_theta_per_deg', 'theta_reference_deg', 'reference_condition'):
                 self.assertIn(name, text)
@@ -909,6 +911,13 @@ class DefaultCollectiveTests(unittest.TestCase):
             row, = rows
             self.assertEqual(row['phase2_motion_mode'], 'NOT ADVANCED')
 
+    def test_interactive_body_velocity_skip_accepts_case_insensitive_choice(self):
+        output, prompts, rows = self.run_default(['yes', '6', '6'], ['no'], '.1', ('unknown', 'SKIP'))
+        self.assertTrue(all('calculate/skip' in call.args[0] for call in prompts.call_args_list[-2:]))
+        self.assertIn('SKIP', output)
+        self.assertEqual({row['body_velocity_mode'] for row in rows}, {'SKIP'})
+        self.assertEqual({row['body_velocity_status'] for row in rows}, {'UNAVAILABLE'})
+
     def test_fixture_resolves_independently_of_working_directory(self):
         import os
         with tempfile.TemporaryDirectory() as directory:
@@ -918,7 +927,7 @@ class DefaultCollectiveTests(unittest.TestCase):
                 text, prompts, rows = self.run_default(['y', '6', '6'], ['Yes'])
             finally:
                 os.chdir(previous)
-        self.assertEqual(prompts.call_count, 12)
+        self.assertEqual(prompts.call_count, 13)
         self.assertIn('Interactive Phase 2 prompt (Yes)', text)
         self.assertIn('Phase 1 elapsed: 5 / 5 s', text)
         self.assertIn('Retained state — 9.809 m AGL', text)
@@ -1131,6 +1140,103 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertAlmostEqual(eastbound['air_forward_mps'], 4)
         self.assertAlmostEqual(eastbound['body_u_mps'], 4 * math.cos(pitch) + math.sin(pitch))
         self.assertAlmostEqual(eastbound['body_w_mps'], 4 * math.sin(pitch) - math.cos(pitch))
+
+    def test_calculated_body_velocity_audits_aircraft_wind_and_air_vectors_separately(self):
+        self.environment.winddirection = 180
+        result = self.transition(
+            prescribed_velocity_mps=(12, 3, 2), prescribed_start_height_m=20,
+            heading_deg=90, pitch_attitude_deg=30, roll_attitude_deg=30,
+            body_velocity_mode='calculate',
+        )
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            audit_path = Path(folder) / 'calculate.csv'
+            tmpe.report_timed_transition(result, audit_path)
+            with audit_path.open(newline='') as stream:
+                first = next(csv.DictReader(stream))
+        self.assertEqual(first['body_velocity_mode'], 'CALCULATE')
+        self.assertEqual(first['body_velocity_status'], 'CALCULATED')
+        for vector, components in (
+            ((12, 3, -2), ('forward_velocity_mps', 'lateral_velocity_mps', 'down_velocity_mps')),
+            ((0, -5, 0), ('wind_forward_mps', 'wind_cross_plane_mps', 'wind_down_mps')),
+            ((12, 8, -2), ('air_forward_mps', 'air_lateral_mps', 'air_down_mps')),
+            ((1 + 6 * math.sqrt(3), 3 + 3.5 * math.sqrt(3), 3 * math.sqrt(3) - 5.5),
+             ('body_u_mps', 'body_v_mps', 'body_w_mps')),
+        ):
+            for value, key in zip(vector, components):
+                self.assertAlmostEqual(float(first[key]), value, msg=key)
+        self.assertIn('CR-166536', first['body_velocity_reference'])
+        self.assertIn('forward', first['body_velocity_input_axes'].lower())
+        self.assertIn('down', first['body_velocity_axes'].lower())
+        self.assertIn('m/s', first['body_velocity_units'])
+        self.assertTrue(first['body_velocity_assumptions'])
+
+    def test_skipping_body_velocity_preserves_kinematics_and_blanks_rotor_flow_reports(self):
+        result = self.transition(
+            prescribed_velocity_mps=(12, 3, 2), prescribed_start_height_m=20,
+            pitch_attitude_deg=10, body_velocity_mode='skip',
+        )
+        self.assertEqual(result['status'], 'PRESCRIBED')
+        self.assertEqual(result['elapsed_s'], .2)
+        self.assertAlmostEqual(result['final_state'].forward_distance_m, 2.4)
+        self.assertAlmostEqual(result['final_state'].lateral_distance_m, .6)
+        self.assertAlmostEqual(result['final_state'].height_agl_m, 20.4)
+        for row in result['rows']:
+            self.assertEqual(row['body_velocity_mode'], 'SKIP')
+            self.assertEqual(row['body_velocity_status'], 'UNAVAILABLE')
+            self.assertEqual(row['body_velocity_reason'],
+                             'body-axis air-relative velocity calculation disabled by user.')
+            for axis in 'uvw':
+                self.assertIsNone(row[f'body_{axis}_mps'])
+                self.assertEqual(row[f'body_{axis}_status'], 'UNAVAILABLE')
+            self.assertIsNone(row['wing_alpha_rad'])
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            audit_path = Path(folder) / 'skip.csv'
+            tmpe.report_timed_transition(result, audit_path)
+            with (Path(folder) / 'skip_reports' / 'stage2_rotors.csv').open(newline='') as stream:
+                rotor_rows = list(csv.DictReader(stream))
+        self.assertEqual(len(rotor_rows), 2 * len(result['rows']))
+        for row in rotor_rows:
+            for value_key, status_key in (
+                ('advance_ratio', 'advance_ratio_status'), ('axial_inflow_ratio', 'axial_inflow_ratio_status'),
+                ('wind_azimuth_rad', 'wind_azimuth_status'), ('induced_inflow_ratio', 'induced_inflow_value_status'),
+                ('mast_h_n', 'mast_h_status'), ('mast_y_n', 'mast_y_status'),
+            ):
+                self.assertEqual(row[value_key], '', msg=value_key)
+                self.assertEqual(row[status_key], 'UNAVAILABLE', msg=status_key)
+
+    def test_skip_blocks_strict_advancement_and_only_demos_that_need_body_airflow(self):
+        start = dict(initial_velocity_mps=(12, 0, 0), prescribed_start_height_m=20,
+                     pitch_attitude_deg=10, body_velocity_mode='skip')
+        strict = self.transition(force_demonstration=False, **start)
+        self.assertEqual(strict['status'], 'UNAVAILABLE')
+        self.assertEqual(strict['elapsed_s'], 0)
+        self.assertEqual(strict['force_advanced_axes'], ())
+        self.assertIn('Force-based advancement is blocked', strict['reason'])
+        self.assertEqual(strict['first_blocker'], 'body-axis air-relative velocity calculation disabled by user.')
+        self.assertIsNone(strict['rows'][0]['net_up_n'])
+
+        preflight = self.transition(force_demonstration=False, body_velocity_mode='skip')['preflight_audit']
+        self.assertEqual(preflight['body_velocity_status'], 'UNAVAILABLE')
+        self.assertIsNone(preflight['left_in_plane_lambda_zero'])
+        self.assertEqual(preflight['left_in_plane_lambda_zero_status'], 'UNAVAILABLE')
+
+        nasa_demo = self.transition(force_demonstration=True, illustrative_rotor_flow=True, **start)
+        self.assertEqual(nasa_demo['elapsed_s'], 0)
+        nasa_row, = nasa_demo['rows']
+        for side in ('left', 'right'):
+            for axis in 'hy':
+                self.assertIsNone(nasa_row[f'{side}_rotor_{axis}_n'])
+                self.assertEqual(nasa_row[f'{side}_rotor_{axis}_status'], 'UNAVAILABLE')
+
+        planar_demo = tmpe.simulate_transition(
+            self.takeoff, self.aircraft, self.environment, None, .2, .1, (90, 90),
+            force_demonstration=True, **start,
+        )
+        self.assertEqual(planar_demo['status'], 'CALCULATED')
+        self.assertEqual(planar_demo['elapsed_s'], .2)
+        self.assertEqual(planar_demo['force_advanced_axes'], ('forward', 'vertical'))
+        self.assertIsNotNone(planar_demo['rows'][0]['lift_n'])
+        self.assertIsNone(planar_demo['rows'][0]['body_u_mps'])
 
     def test_missing_pitch_leaves_projected_velocity_and_advance_ratio_blank(self):
         transition = self.transition()
@@ -1947,12 +2053,37 @@ class TimedTransitionTests(unittest.TestCase):
         self.assertIn('Axes advanced — forward, right and up (position)', report)
         self.assertNotIn('STRICT-MODE GATE', report)
         self.assertEqual(final['phase2_mode_source'], '--transition-kinematic')
+        self.assertEqual(final['body_velocity_mode'], 'CALCULATE')
         self.assertEqual(final['phase2_motion_mode'], 'PRESCRIBED KINEMATIC')
         self.assertEqual(final['phase2_force_balance_role'], 'DIAGNOSTIC ONLY')
         self.assertEqual(final['net_up_n'], '')
         for key, expected in (('height_agl_m', 20.25), ('forward_distance_m', 6.25),
                               ('lateral_distance_m', .75), ('left_nacelle_deg', 35), ('right_nacelle_deg', 45)):
             self.assertAlmostEqual(float(final[key]), expected)
+
+    def test_cli_skip_keeps_existing_reports_and_explains_strict_block(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            audit = Path(directory) / 'audit.csv'
+            flags = ['--rotor-model', 'unsupported', '--duration', '1', '--transition-duration', '.2',
+                     '--transition-strict', '--transition-start-height-m', '20',
+                     '--transition-start-velocity', '12:0:0', '--transition-pitch-deg', '0',
+                     '--transition-body-velocity-mode', 'skip', '--transition-audit', str(audit)]
+            with patch('builtins.input', side_effect=[''] * 5) as prompts, contextlib.redirect_stdout(output):
+                tmpe.main(flags)
+            with audit.open(newline='') as stream:
+                row, = csv.DictReader(stream)
+            report_files = {file.name for file in Path(directory).rglob('*.csv')}
+        self.assertEqual(prompts.call_count, 5)
+        self.assertEqual(report_files, {'audit.csv', 'stage2_checkpoints.csv', 'stage2_blockers.csv',
+                                        'stage2_rotors.csv', 'stage2_aero.csv'})
+        self.assertEqual(row['body_velocity_mode'], 'SKIP')
+        self.assertEqual(row['body_velocity_mode_source'], '--transition-body-velocity-mode')
+        for axis in 'uvw':
+            self.assertEqual(row[f'body_{axis}_mps'], '')
+        summary, _ = output.getvalue().split('PHASE 1 — HELICOPTER TAKEOFF', 1)
+        self.assertIn('SKIP', summary)
+        self.assertIn('Force-based advancement is blocked', output.getvalue())
 
     def test_cli_prescribed_body_rates_convert_degrees_and_are_audited_at_each_step(self):
         output = io.StringIO()

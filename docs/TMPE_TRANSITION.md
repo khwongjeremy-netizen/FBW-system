@@ -59,9 +59,10 @@ CSV label the inherited state and distinguish held, assumed and unavailable
 loads. The trajectory is for software testing and XV-15 performance remains
 unvalidated.
 The legacy `--illustrative-transition` flag selects the software-test wing
-coefficients and `--illustrative-rotor-flow` selects the NASA coefficient
-path with explicit `H = Y = 0` per rotor. Any use of those assumptions is
-visible in the reports. The NASA lookup still requires valid table coverage.
+coefficients. In CALCULATE mode, `--illustrative-rotor-flow` selects the
+NASA coefficient path with explicit `H = Y = 0` per rotor. Any use of
+those assumptions is visible in the reports. The NASA lookup still requires
+valid table coverage.
 
 For the full-duration prescribed demonstration, supply constant velocities
 with `--transition-kinematic FORWARD:RIGHT:UP` (m/s). The existing two-component
@@ -82,6 +83,42 @@ Use `--nacelle-schedule 90:90 45:45 0:0` to print additional untimed geometric
 samples. Python callers can opt into the two-stage timing with
 `simulate_transition(..., conversion_duration_s=12)`.
 
+## Phase 2 body-axis air-relative velocity
+
+Use `--transition-body-velocity-mode calculate` or
+`--transition-body-velocity-mode skip`. When the flight mode is selected
+interactively, the body velocity prompt accepts `calculate`, `skip`, or
+Enter for `calculate`. A flight mode selected on the command line defaults
+to `calculate` unless you supply the body velocity option. The run summary
+shows the selection.
+
+- **CALCULATE** subtracts ambient wind velocity from the aircraft's
+  ground-relative velocity in heading-level forward/right/down axes. It
+  rotates the result through the prescribed pitch and roll to obtain
+  aircraft air-relative `U`, `V`, and `W` in body forward/right/down axes
+  in m/s. Heading defaults to north, omitted roll is treated as level for
+  this projection, and the wind input is horizontal. Supply
+  `--transition-pitch-deg` for the full projection. The wide audit records
+  the separate aircraft, wind, and relative velocity inputs, the attitude
+  and projection assumptions, and the body-axis results. [NASA CR-166536,
+  p. A-7](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=75)
+- **SKIP** leaves `U`, `V`, and `W` blank with status `UNAVAILABLE` and
+  reason “body-axis air-relative velocity calculation disabled by user.”
+  Hub and mast external velocities, advance ratio `μ`, external inflow
+  `λ₀`, wind azimuth `ξ`, dependent induced inflow and rotor `H`/`Y`
+  are unavailable. The NASA wing correction and airframe loads that
+  require body airflow are also unavailable. Individual geometry, shaft
+  speed and held axial thrust diagnostics can still be reported. Prescribed
+  kinematics continue on the requested clock. The planar force
+  demonstration can advance when its held axial thrust and planar wing
+  model provide the necessary inputs. The NASA force demonstration requires
+  the skipped airflow, and strict physics reports that the skipped airflow
+  blocks force-based advancement. Python rotor-flow providers run in
+  CALCULATE mode.
+
+Append `--transition-body-velocity-mode skip` to the prescribed example
+above to run the same motion with the body-axis airflow fields unavailable.
+
 ## Phase 2 body rates
 
 The interactive Phase 2 setup offers fixed or prescribed body rates. When you
@@ -101,10 +138,11 @@ you supply a rate option. The run summary shows the selected mode and its source
   prescribed mode when the mode flag is omitted. For a negative `P`, use
   `--transition-body-rates-deg-s=-1:2:3`.
 
-Prescribed rates correct airflow and leave aircraft attitude fixed. The model
-does not simulate rotational motion. Prescribed kinematic position still follows
-the supplied ground velocities. The planar force demonstration requires zero
-body rates. Both rate modes are unvalidated as XV-15 flight physics.
+Prescribed rates correct airflow in CALCULATE mode and leave aircraft attitude
+fixed. Prescribed kinematic position still follows the supplied ground
+velocities. The planar force demonstration requires zero legacy initial
+motion rates and permits constant prescribed rates as airflow inputs.
+Both rate modes are unvalidated as XV-15 flight physics.
 
 The wide audit records rate inputs and their sources, along with body and mast
 hub velocities in m/s where available. Prescribed-rate hub calculations require
