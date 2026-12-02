@@ -2079,12 +2079,40 @@ def resolve_xv15_induced_inflow(state, audit, *, thrust, mu, lambda_zero):
                           status=factor_status, reason='' if value is not None else f'Sourced {symbol} required')
     supplied = rotor_input_number(state.induced_inflow) if source else None
     if supplied is not None:
-        status, reason = 'PROVIDED / NOT ITERATED', 'Sourced operating λ_i supplied'
-    else:
-        status, reason = 'UNAVAILABLE', 'Supply a sourced operating λ_i. Fig. A1-3 iteration is disabled.'
-        if missing:
-            reason = 'Missing or invalid: ' + ', '.join(missing) + '. ' + reason
-    audit_rotor_value(audit, 'in_plane_induced_iteration_count', None, '1', equation, reason=reason)
+        audit_rotor_value(audit, 'in_plane_induced_inflow', supplied, '1',
+                          f'{equation} | {source}', status='PROVIDED / NOT ITERATED',
+                          reason='Sourced operating λ_i supplied')
+        audit_rotor_value(audit, 'in_plane_induced_iteration_count', None, '1', equation,
+                          status='NOT ITERATED', reason='Sourced operating λ_i supplied')
+        audit['in_plane_induced_convergence_status'] = 'PROVIDED / NOT ITERATED'
+        audit['in_plane_induced_convergence_source'] = equation
+        audit['in_plane_induced_convergence_reason'] = 'Sourced operating λ_i supplied'
+        return
+
+    if missing:
+        reason = ('Missing or invalid: ' + ', '.join(missing) +
+                  '. Supply the complete sourced factor set before enabling iteration.')
+        audit_rotor_value(audit, 'in_plane_induced_iteration_count', None, '1', equation, reason=reason)
+        audit['in_plane_induced_convergence_status'] = 'UNAVAILABLE'
+        audit['in_plane_induced_convergence_source'] = equation
+        audit['in_plane_induced_convergence_reason'] = reason
+        return
+
+    factor_values = {
+        key: rotor_input_number(getattr(state, key), positive=key == 'tip_loss_factor')
+        for key in ('tip_loss_factor', 'ground_effect_factor', 'washout', 'side_by_side_factor', 'tandem_factor')
+    }
+    inflow, iterations, status, reason = calculate_xv15_induced_inflow(
+        thrust_n=thrust, dn_n=audit.get('in_plane_dn_n'), mu=mu, lambda_zero=lambda_zero,
+        tip_loss_factor=factor_values['tip_loss_factor'],
+        ground_effect_factor=factor_values['ground_effect_factor'],
+        washout=factor_values['washout'],
+        side_by_side_factor=factor_values['side_by_side_factor'],
+        tandem_factor=factor_values['tandem_factor'])
+    audit_rotor_value(audit, 'in_plane_induced_inflow', inflow, '1', equation,
+                      status=status, reason=reason)
+    audit_rotor_value(audit, 'in_plane_induced_iteration_count', iterations, '1', equation,
+                      status=status, reason=reason)
     audit['in_plane_induced_convergence_status'] = status
     audit['in_plane_induced_convergence_source'] = equation
     audit['in_plane_induced_convergence_reason'] = reason
