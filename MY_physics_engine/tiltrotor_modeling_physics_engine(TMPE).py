@@ -4968,6 +4968,7 @@ def report_transition(result):
     print('\nOPTIONAL NACELLE GEOMETRY SAMPLES')
     state = result['starting_state']
     print('\n--- Initial aircraft state ---')
+    print('DEMO ONLY — UNVALIDATED: these untimed angle samples advance no trajectory; thrust is held and rotor/wing dynamics are omitted.')
     for label, value, unit in (
         ('STARTING ALTITUDE', state.height_agl_m, 'm'),
         ('STARTING VERTICAL SPEED', state.vertical_velocity_mps, 'm/s'),
@@ -5211,6 +5212,60 @@ def report_takeoff_diagnostics(result, verbose=False):
         print('  No OGE 7% download or reported 93% efficiency is silently applied to runway liftoff.')
 
 
+def report_run_footer(takeoff, transition, polar):
+    """Print a compact run interpretation from existing run/audit fields."""
+    row = transition['rows'][-1] if transition['rows'] else transition['preflight_audit']
+    mode = row.get('phase2_requested_mode')
+    if mode == 'STRICT PHYSICS':
+        blocker = transition.get('first_blocker') or transition.get('reason') or 'complete supported aircraft loads and motion inputs'
+        if row.get('blocker_initial_state'):
+            blocker = row['blocker_initial_state'].split(' | ')[0]
+        if len(blocker) > 140:
+            blocker = blocker[:137].rstrip() + '...'
+        elapsed = transition.get('elapsed_s', 0)
+        advanced = 'no Phase 2 trajectory advanced' if elapsed <= 0 else f"Phase 2 advanced for {elapsed:g}/{transition['requested_s']:g} s"
+        print('\nSTRICT PHYSICS — UNVALIDATED')
+        print(f'{advanced}; blocked by {blocker}.')
+        print('Major missing physics: complete forces, moments/inertia and control histories are unavailable.')
+        return
+    if mode == 'PRESCRIBED KINEMATIC':
+        elapsed = transition.get('elapsed_s', 0)
+        conversion = transition.get('conversion')
+        if elapsed > 0:
+            advanced = f"prescribed motion advanced for {elapsed:g}/{transition['requested_s']:g} s"
+        elif conversion and conversion.get('status') == 'COMPLETED':
+            advanced = 'prescribed nacelle conversion completed; no force-integration trajectory advanced'
+        else:
+            advanced = 'prescribed path was not advanced'
+        print('\nPRESCRIBED MOTION — UNVALIDATED')
+        print(f'{advanced}; forces, H/Y and wake loads are diagnostic rather than used to advance the path.')
+        print('Major missing physics: supported 6-DOF response, rotor-induced effects and matched forces/moments/control histories.')
+        return
+    fixture = any(takeoff[side].get('ct_status') == 'ASSUMED' or illustrative_rotor_status(
+        takeoff[side].get('source_status') or takeoff[side].get('calibration_status')) for side in ('left', 'right'))
+    assumptions = []
+    if fixture:
+        assumptions.append('Phase 1 uses synthetic thrust')
+    if transition.get('demonstration'):
+        assumptions.append('Phase 2 holds that thrust')
+    elif transition.get('force_model'):
+        assumptions.append('Phase 2 holds modeled thrust')
+    if polar is None:
+        assumptions.append('constant illustrative wing coefficients')
+    if all(row.get(f'{side}_rotor_rpm_status') == HELD_HOVER_RPM_STATUS for side in ('left', 'right')):
+        assumptions.append('fixed RPM')
+    if row.get('body_rate_mode') == 'fixed':
+        assumptions.append('zero body rates')
+    elif row.get('body_rate_mode') == 'prescribed':
+        assumptions.append('prescribed body rates for airflow')
+    elapsed = transition.get('elapsed_s', 0)
+    advanced = f"Phase 2 illustrative trajectory advanced {elapsed:g}/{transition['requested_s']:g} s" if elapsed > 0 else 'no illustrative trajectory advanced'
+    assumptions_text = '; '.join(dict.fromkeys(assumptions)) if assumptions else 'illustrative force assumptions'
+    print('\nDEMO ONLY — UNVALIDATED')
+    print(f'{advanced}; {assumptions_text}.')
+    print('Omitted physics: rotor H/Y and induced inflow; wake effects and validated aircraft dynamics are excluded.')
+
+
 def report_run_summary(transition, takeoff, end_angles):
     row = transition['rows'][0] if transition['rows'] else transition['preflight_audit']
     print('\nRUN SUMMARY')
@@ -5253,6 +5308,41 @@ def report_run_summary(transition, takeoff, end_angles):
 
 
 def report_takeoff_summary(result, duration_s):
+    balance, motion = result['balance'], result['motion']
+    print('\nPHASE 1 — HELICOPTER TAKEOFF')
+    # Print run-specific footer at the end of the takeoff summary
+    # (Assumes 'takeoff', 'transition', and 'polar' are available in the calling context)
+    # Uncomment and adapt as needed in your main reporting flow:
+    # report_run_footer(takeoff, transition, polar)
+    balance, motion = result['balance'], result['motion']
+    print('\nPHASE 1 — HELICOPTER TAKEOFF')
+    # Print run-specific footer at the end of the takeoff summary
+    # (Assumes 'takeoff', 'transition', and 'polar' are available in the calling context)
+    # Uncomment and adapt as needed in your main reporting flow:
+    # report_run_footer(takeoff, transition, polar)
+    balance, motion = result['balance'], result['motion']
+    
+
+    # Print run-specific footer at the end of the takeoff summary
+    # (Assumes 'takeoff', 'transition', and 'polar' are available in the calling context)
+    # Uncomment and adapt as needed in your main reporting flow:
+    # report_run_footer(takeoff, transition, polar)
+    balance, motion = result['balance'], result['motion']
+    balance, motion = result['balance'], result['motion']
+    
+
+    # Print run-specific footer at the end of the takeoff summary
+    # (Assumes 'takeoff', 'transition', and 'polar' are available in the calling context)
+    # Uncomment and adapt as needed in your main reporting flow:
+    # report_run_footer(takeoff, transition, polar)
+    balance, motion = result['balance'], result['motion']
+    balance, motion = result['balance'], result['motion']
+    
+
+    # Print run-specific footer at the end of the takeoff summary
+    # (Assumes 'takeoff', 'transition', and 'polar' are available in the calling context)
+    # Uncomment and adapt as needed in your main reporting flow:
+    # report_run_footer(takeoff, transition, polar)
     balance, motion = result['balance'], result['motion']
     print('\nPHASE 1 — HELICOPTER TAKEOFF')
     print(f"Phase 1 elapsed: {result['elapsed_s']:.6g} / {duration_s:.6g} s")
@@ -5407,6 +5497,14 @@ def report_run_inputs(aircraft, environment, takeoff, phase1_s, phase2_s, dt, en
 
 
 def main(argv=None):
+    parser = argparse.ArgumentParser(description='TMPE :: XV-15 HELICOPTER TAKEOFF')
+    # ...existing code...
+    if args.verbose:
+        flow = calculate_aoa(state, environment, aircraft.wing_incidence_deg)
+        report_details(environment, aircraft, wing_aerodynamics(flow))
+        report_aoa(state, aircraft, wing_aerodynamics(flow))
+
+    report_run_footer(result, transition, polar)
     parser = argparse.ArgumentParser(description='TMPE :: XV-15 HELICOPTER TAKEOFF')
     parser.add_argument('-v', '--verbose', action='store_true',
                         help='show detailed checkpoints, model inputs, assumptions, equations and secondary AoA trace')
