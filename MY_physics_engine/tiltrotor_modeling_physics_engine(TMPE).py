@@ -2940,6 +2940,10 @@ def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=No
                cl=None, cd=None, lift_n=None, drag_n=None, wing_forward_n=None, wing_up_n=None,
                air_density_kg_m3=environment.air_density, wing_area_m2=aircraft.wing_area_m2,
                wing_incidence_deg=aircraft.wing_incidence_deg, aero_reference_area_m2=area,
+               aero_coefficient_source=('PRESCRIBED SOFTWARE TEST — CL=0.50, CD=0.08'
+                                      if polar is None else 'PENDING APPLICABLE POLAR EVALUATION'),
+               aero_reference_area_source=('XML wing area 169 ft²' if not nasa else
+                                           'NASA wing-pylon reference area 181 ft²'),
                aero_source=SIMPLIFIED_TRANSITION_LABEL if polar is None else polar.source,
                aero_user_source=None if polar is None else polar.user_source, aero_validation='UNVALIDATED',
                aero_status='UNAVAILABLE', aero_reason='', **pitch_audit)
@@ -4965,6 +4969,60 @@ def sample_nacelle_transition(takeoff_result, angle_pairs):
 
 
 def report_transition(result):
+    print('\nOPTIONAL NACELLE GEOMETRY SAMPLES')
+    # Old block replaced: explicit mode-specific coefficient and area reporting for wing/aero status
+    polar = result.get('polar')
+    row = result['rows'][-1] if result['rows'] else result.get('preflight_audit', {})
+    evaluated = row.get('aero_status') not in (None, 'UNAVAILABLE')
+    print('\nWING/AERO STATUS')
+    if polar is None:
+        print('Coefficients — ILLUSTRATIVE / ASSUMED CONSTANTS')
+        print('CL/CD — 0.50 / 0.08 | prescribed software-test inputs, not XV-15 data')
+        print('Reference area — XML wing area 169 ft² (15.7006 m²); separate from NASA 181 ft² polar area')
+    elif isinstance(polar, XV15WingPylonPolar):
+        print(f'Coefficient source — NASA report tables | {polar.status}')
+        print('CL/CD — applicable NASA AoA, Mach, mast and flap lookup; illustrative constants are not fallback values')
+        print('Reference area — NASA wing-pylon area 181 ft² (16.8153 m²); separate from XML 169 ft²')
+    else:
+        print(f'Coefficient source — {Path(polar.source).name} | {polar.status}')
+        print('Reference area — XML wing area 169 ft² (15.7006 m²); separate from NASA 181 ft² polar area')
+        if polar.user_source:
+            print(f'User-provided source metadata: {polar.user_source}')
+    if not evaluated:
+        print('Phase 2 wing forces — NOT EVALUATED')
+    else:
+        print(f"Wing forces — {row['aero_status']}")
+        angle = row['wing_alpha_deg']
+        aoa_status = row['wing_alpha_status']
+        print('Wing AoA — ' + (f'{report_cell(angle)}° | ' if angle is not None else '') + aoa_status)
+        if row.get('cl') is not None and row.get('cd') is not None:
+            print(f"Evaluated CL/CD — {row['cl']:g} / {row['cd']:g} | {row.get('aero_coefficient_source', 'Coefficient source unavailable')}")
+        if row.get('aero_reference_area_m2') is not None:
+            area_ft2 = row['aero_reference_area_m2'] / 0.09290304
+            print(f"Evaluated reference area — {area_ft2:.6g} ft² ({row['aero_reference_area_m2']:.6g} m²) | {row.get('aero_reference_area_source', 'Area source unavailable')}")
+    # Print summary of transition results, including evaluated CL/CD and provenance if available.
+    row = result['rows'][-1] if result.get('rows') else result.get('preflight_audit', {})
+    angle = row.get('wing_alpha_deg')
+    aoa_status = row.get('wing_alpha_status', 'UNAVAILABLE')
+    print(f"Wing AoA — {f'{report_cell(angle)}° | ' if angle is not None else ''}{aoa_status}")
+    if row.get('cl') is not None and row.get('cd') is not None:
+        print(f"Evaluated CL/CD — {row['cl']:g} / {row['cd']:g} | {row.get('aero_coefficient_source', 'Coefficient source unavailable')}")
+    if row.get('aero_reference_area_m2') is not None:
+        area_ft2 = row['aero_reference_area_m2'] / 0.09290304
+        print(f"Evaluated reference area — {area_ft2:.6g} ft² ({row['aero_reference_area_m2']:.6g} m²) | {row.get('aero_reference_area_source', 'Area source unavailable')}")
+    print('\nWING/AERO STATUS')
+    polar = result.get('polar')
+    if polar is None:
+        print('Coefficients — ILLUSTRATIVE / ASSUMED CONSTANTS')
+        print('CL/CD — 0.50 / 0.08 | prescribed software-test inputs, not XV-15 data')
+        print('Reference area — XML wing area 169 ft² (15.7006 m²); separate from NASA 181 ft² polar area')
+    elif isinstance(polar, XV15WingPylonPolar):
+        print(f'Coefficient source — NASA report tables | {polar.status}')
+        print('CL/CD — applicable NASA AoA, Mach, mast and flap lookup; illustrative constants are not fallback values')
+        print('Reference area — NASA wing-pylon area 181 ft² (16.8153 m²); separate from XML 169 ft²')
+    else:
+        print(f'Coefficient source — {Path(polar.source).name} | {polar.status}')
+        print('Reference area — XML wing area 169 ft² (15.7006 m²); separate from NASA 181 ft² polar area')
     print('\nOPTIONAL NACELLE GEOMETRY SAMPLES')
     state = result['starting_state']
     print('\n--- Initial aircraft state ---')
