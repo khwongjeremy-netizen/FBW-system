@@ -39,6 +39,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_DIR / "data(v.2)"
 calculate_airframe_loads = runpy.run_path(str(PROJECT_DIR / 'xv15_airframe.py'))['calculate_airframe_loads']
 XV15_TRIM_PITCH = runpy.run_path(str(PROJECT_DIR / 'xv15_transition_trim_pitch.py'))
+XV15_TRIM_BENCHMARK = runpy.run_path(str(PROJECT_DIR / 'xv15_trim_benchmark.py'))
 G = 9.80665
 ROTOR_DIAMETER_XML_PATH = 'proprotor_and_drive_system/rotor_diameter'
 HOVER_RPM_XML_PATH = "proprotor_and_drive_system/design_rotor_speed[@mode='hover']"
@@ -1193,8 +1194,9 @@ class XV15InPlaneState:
     """Sourced per-rotor inputs at the evaluated operating point.
 
     Use local rotor conventions for cyclic controls and wind-mast flapping.
-    Angles are radians. The legacy H-bar coefficient field is audited as a
-    candidate pending a sourced definition and value for A-30's C1R/L.
+    Angles are radians. Supply a sourced operating value for A-30's C1R/L
+    as h_inflow_c1_per_rotor. The legacy coefficient is an illustrative
+    candidate that requires explicit opt-in.
     """
 
     source: str = ''
@@ -1245,6 +1247,7 @@ class XV15InPlaneState:
     flapping_forcing_nm: tuple | None = None
     flapping_prior_rad: tuple | None = None
     flapping_step_s: float | None = None
+    h_inflow_c1_per_rotor: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1335,6 +1338,8 @@ PRESCRIBED_RATES_ASSUMPTION = ('Constant user-prescribed body rates correct roto
                               'The model applies the selected attitude independently of those rates.')
 SPATIAL_ROTOR_FLOW_SOURCE = 'TMPE Phase 2 wind and selected attitude/rate inputs'
 BODY_VELOCITY_MODES = ('calculate', 'skip')
+PHASE2_HY_MODES = ('equation', 'a31-reference')
+A31_HY_DISPLAY_REASON = 'A-31 reference display selected. Equation H/Y are unavailable in this mode.'
 BODY_VELOCITY_SKIP_REASON = 'body-axis air-relative velocity calculation disabled by user.'
 BODY_VELOCITY_REFERENCE = 'NASA CR-166536 p. 11, pp. A-5–A-7 and A-189–A-198'
 PITCH_MODES = {'user': 'USER', 'nasa-trim': 'NASA TRIM ESTIMATE', 'fixed-test': 'FIXED TEST VALUE', 'off': 'OFF'}
@@ -1869,13 +1874,21 @@ def calculate_xv15_blade_performance(state, *, mu, tip_mach, mast_angle_deg, den
 
 def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
                                   tip_speed, radius, density, solidity, delta3_tan,
-                                  derived=None, derivation_audit=None, force_status='CALCULATED'):
+                                  derived=None, derivation_audit=None, force_status='CALCULATED',
+                                  allow_illustrative_hy=False, disabled_reason=''):
     """Evaluate CR-166536 Section 9 from sourced operating inputs, then rotate by Section 10."""
     state = state if state is not None else XV15InPlaneState()
     source = state.source.strip() if isinstance(state.source, str) else ''
     audit = dict(derivation_audit or {})
     derived = derived or {}
     xi = rotor_input_number(xi)
+    candidate = rotor_input_number(state.h_lambda_coefficient) if source else None
+    h_coefficient = rotor_input_number(state.h_inflow_c1_per_rotor) if source else None
+    uses_candidate = allow_illustrative_hy and h_coefficient is None and candidate is not None
+    if uses_candidate:
+        h_coefficient = candidate
+    if uses_candidate or state.assumptions:
+        force_status = ILLUSTRATIVE_CALCULATION
 
     def record(key, value, equation, *, status='CALCULATED', input_source='', units='1', reason=''):
         audit[key] = value
@@ -1893,10 +1906,11 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
         from_state = source and value is not None
         values[key] = value if from_state else derived.get(key)
         reason = label if value is None else f'source for {label}'
-        record(f'in_plane_{key}', values[key], f'NASA CR-166536 {page}', input_source=source,
-               status=('PROVIDED / ASSUMPTIONS' if state.assumptions else 'PROVIDED') if from_state else force_status,
-               units='rad' if key.endswith('_rad') else '1/rad' if key.endswith('_per_rad') else '1',
-               reason=f'Missing or invalid: {reason}')
+        if key != 'induced_inflow' or 'in_plane_induced_inflow' not in audit:
+            record(f'in_plane_{key}', values[key], f'NASA CR-166536 {page}', input_source=source,
+                   status=('PROVIDED / ASSUMPTIONS' if state.assumptions else 'PROVIDED') if from_state else force_status,
+                   units='rad' if key.endswith('_rad') else '1/rad' if key.endswith('_per_rad') else '1',
+                   reason=f'Missing or invalid: {reason}')
         if values[key] is None:
             missing.append(reason)
 
@@ -1946,33 +1960,50 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
         (cyclic_a, 'wind-mast lateral cyclic A-bar1'),
         (cyclic_b, 'wind-mast longitudinal cyclic B-bar1'),
     ) if value is None)
-    # A-30 Section 9 prints C1R/L. The supplied candidate has no established mapping to that coefficient.
     h_bar = y_bar = None
-    candidate = rotor_input_number(state.h_lambda_coefficient) if source else None
-    record('in_plane_h_lambda_coefficient', None, 'NASA CR-166536 p. A-30, Section 9', reason=H_BAR_BLOCKER)
-    record('in_plane_h_lambda_coefficient_candidate', candidate, 'NASA CR-166536 p. A-30, Section 9',
-           status='UNVERIFIED / NOT USED', input_source=source, reason=H_BAR_BLOCKER)
-    audit['in_plane_h_lambda_coefficient_candidate_reason'] = H_BAR_BLOCKER
-    missing.append(H_BAR_BLOCKER)
+    h_equation = 'NASA CR-166536 p. A-30, Section 9'
+    coefficient_status = (ILLUSTRATIVE_CALCULATION if uses_candidate else
+                          'PROVIDED / ASSUMPTIONS' if state.assumptions else 'PROVIDED')
+    record('in_plane_h_lambda_coefficient', h_coefficient, h_equation,
+           status=coefficient_status, input_source=source, reason=H_BAR_BLOCKER)
+    record('in_plane_h_lambda_coefficient_candidate', candidate, h_equation,
+           status=ILLUSTRATIVE_CALCULATION if uses_candidate else 'UNVERIFIED / NOT USED', input_source=source)
+    audit['in_plane_h_lambda_coefficient_candidate_reason'] = (
+        'The illustrative opt-in uses the legacy candidate as C₁R/L.' if uses_candidate
+        else H_BAR_BLOCKER if h_coefficient is None else 'The sourced C₁R/L takes precedence.')
+    if h_coefficient is None:
+        missing.append(H_BAR_BLOCKER)
     cs0, cs1, cs2, cc1, cc2 = (values[key] for key in ('cs0', 'cs1', 'cs2', 'cc1', 'cc2'))
     coning = values['coning_rad']
     flap_a = values['longitudinal_flap_rad']
     flap_b = values['lateral_flap_rad']
     distribution = values['inflow_distribution']
     drag = values['profile_drag_factor']
-    y_bar_dependencies = (
+    wind_mast_dependencies = (
         (q6, 'Q6'), (mu, 'μ'), (inflow, 'λ'), (induced, 'λ_i'), (p_hat, 'p-hat'), (q_hat, 'q-hat'),
         (delta3_tan, 'tan(δ3)'), (cyclic_a, 'A-bar1'), (cyclic_b, 'B-bar1'),
         (cs0, 'CS0'), (cs1, 'CS1'), (cs2, 'CS2'), (cc1, 'CC1'), (cc2, 'CC2'),
         (coning, 'operating coning'), (flap_a, 'a-bar1'), (flap_b, 'b-bar1'),
         (distribution, 'inflow distribution K'), (drag, 'Cdf'),
     )
-    y_bar_missing = [label for value, label in y_bar_dependencies if value is None]
-    if not y_bar_missing:
+    missing_wind_mast = [label for value, label in wind_mast_dependencies if value is None]
+    if not missing_wind_mast and not disabled_reason:
         induced_skew = distribution * induced
         cyclic_inflow = (cc1 * inflow + cs0 * inflow * inflow) / 2
         cyclic_coning = (cc2 + cs1 * inflow) * coning / 2
         profile_drag = drag * math.hypot(1, 4 * inflow / 3)
+        if h_coefficient is not None:
+            # A-30 Section 9 uses C1R/L for the term proportional to total inflow.
+            h_bar = rotor_input_number(q6 * (
+                cs0 * mu * inflow / 2 + cs2 * (flap_a - p_hat / 2)
+                - h_coefficient * inflow * (1.5 * flap_a - p_hat)
+                - cc2 * coning / 2 * (flap_b - 4 * induced_skew / 3 + q_hat)
+                - cyclic_b * cyclic_inflow + cyclic_a * cyclic_coning
+                - delta3_tan * (cc2 * coning * flap_a / 2 - cc1 * inflow * flap_b / 2
+                                - 8 * cs2 * inflow * inflow * flap_b / 9)
+                + profile_drag * (4 * mu / 3 - coning * q_hat)))
+            if h_bar is None:
+                missing.append('finite wind-mast H-bar')
         # A-31 Section 9, continued. Values already use each rotor's local signs.
         y_bar = rotor_input_number(q6 * (
             cs0 * mu * mu * flap_b / 2 + cs2 * (flap_b - 2 * induced_skew / 3 + q_hat / 2)
@@ -1992,6 +2023,8 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
         sin_xi = 0.0 if xi == 0 or abs(xi) == math.pi else math.sin(xi)
 
     def rotate(h_weight, y_weight):
+        if disabled_reason:
+            return None, disabled_reason
         if xi is None:
             return None, 'Requires a defined wind azimuth ξ'
         terms = ((h_bar, h_weight, 'H-bar'), (y_bar, y_weight, 'Y-bar'))
@@ -2003,13 +2036,16 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
 
     h, h_reason = rotate(cos_xi, sin_xi)
     y, y_reason = rotate(-sin_xi if sin_xi is not None else None, cos_xi)
-    y_bar_reason = 'Missing or invalid: ' + ', '.join(y_bar_missing) if y_bar_missing else 'Requires finite Y-bar'
-    record('rotor_h_bar_n', h_bar, 'NASA CR-166536 p. A-30, Section 9', units='N', reason=H_BAR_BLOCKER)
+    missing_wind_mast_reason = 'Missing or invalid: ' + ', '.join(missing_wind_mast) if missing_wind_mast else ''
+    h_bar_reason = ' '.join(filter(None, (H_BAR_BLOCKER if h_coefficient is None else '', missing_wind_mast_reason)))
+    record('rotor_h_bar_n', h_bar, h_equation, units='N', status=force_status,
+           reason=disabled_reason or h_bar_reason or 'Requires finite H-bar')
     record('rotor_y_bar_n', y_bar, 'NASA CR-166536 p. A-31, Section 9', units='N', status=force_status,
-           reason=y_bar_reason)
+           reason=disabled_reason or missing_wind_mast_reason or 'Requires finite Y-bar')
     record('nasa_rotor_h_n', h, MAST_FORCE_ROTATION_SOURCE, units='N', status=force_status, reason=h_reason)
     record('nasa_rotor_y_n', y, MAST_FORCE_ROTATION_SOURCE, units='N', status=force_status, reason=y_reason)
-    audit['nasa_in_plane_missing_inputs'] = '; '.join(missing)
+    audit['nasa_in_plane_missing_inputs'] = (disabled_reason if disabled_reason == A31_HY_DISPLAY_REASON
+                                             else '; '.join(filter(None, (disabled_reason, *missing))))
     return h, y, audit
 
 
@@ -2172,7 +2208,7 @@ def resolve_xv15_flapping(state, derived, audit, *, force_status):
 
 def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps, up_mps, air_density,
                              *, rotor_mast_angles_deg=None, mast_angle_source=None, temperature_c=None,
-                             cg_airspeed_mps=None):
+                             cg_airspeed_mps=None, in_plane_mode=None, allow_illustrative_hy=False):
     """Apply CR-166536 hub, wind-mast and force-coefficient equations per rotor."""
     def sum_products(*terms):
         # A known zero multiplier removes the other input's dependency.
@@ -2384,6 +2420,8 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
                            for axis, value in zip('xyz', offset) if value is None)
         rpm = rotor_input_number(operating_point.rpm, positive=True)
         t, h, y = map(rotor_input_number, (operating_point.t_n, operating_point.h_n, operating_point.y_n))
+        if in_plane_mode is not None:
+            h = y = None
         missing.extend(f'{side} {label}' for value, label in (
             (mast_angle_deg, 'mast angle beta_m for mast-axis hub velocity and μ'),
             (rpm, 'operating rotor RPM for Ω, μ and C_RF'),
@@ -2485,7 +2523,7 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
             p_hat = sum_products((cos_xi / omega_effective, p_mast), (sin_xi / omega_effective, q_mast))
             q_hat = sum_products((-sin_xi / omega_effective, p_mast), (cos_xi / omega_effective, q_mast))
         state = operating_point.in_plane_state or XV15InPlaneState()
-        assumed_thrust = illustrative_rotor_status(operating_point.t_status)
+        assumed_thrust = t is not None and illustrative_rotor_status(operating_point.t_status)
         calculated_force_status = (ILLUSTRATIVE_CALCULATION
                                    if assumed_thrust or state.assumptions or inputs.illustrative_hub_offsets else 'CALCULATED')
         derived, derivation_audit = calculate_xv15_blade_performance(
@@ -2501,11 +2539,22 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
                 if derivation_audit[key] is not None:
                     derivation_audit[f'{key}_status'] = ILLUSTRATIVE_CALCULATION
         resolve_xv15_induced_inflow(state, derivation_audit, thrust=t, mu=advance_ratio, lambda_zero=lambda_zero)
+        induced = derivation_audit.get('in_plane_induced_inflow')
+        if induced is not None:
+            derived['induced_inflow'] = induced
         resolve_xv15_flapping(state, derived, derivation_audit, force_status=calculated_force_status)
+        equation_blocker = ''
+        if in_plane_mode == 'a31-reference':
+            equation_blocker = A31_HY_DISPLAY_REASON
+        elif in_plane_mode == 'equation' and not allow_illustrative_hy and calculated_force_status == ILLUSTRATIVE_CALCULATION:
+            equation_blocker = 'Sourced operating inputs required. Current H/Y inputs include assumptions.'
         h_calc, y_calc, force_audit = calculate_xv15_in_plane_forces(
             state, xi=xi, mu=advance_ratio, lambda_zero=lambda_zero, p_hat=p_hat, q_hat=q_hat,
             tip_speed=tip_speed, radius=radius, density=density, solidity=solidity, delta3_tan=delta3_tan,
-            derived=derived, derivation_audit=derivation_audit, force_status=calculated_force_status)
+            derived=derived, derivation_audit=derivation_audit, force_status=calculated_force_status,
+            allow_illustrative_hy=allow_illustrative_hy, disabled_reason=equation_blocker)
+        if force_audit['in_plane_h_lambda_coefficient_status'] == ILLUSTRATIVE_CALCULATION:
+            calculated_force_status = ILLUSTRATIVE_CALCULATION
         force_audit['in_plane_state_assumptions'] = state.assumptions
         audit.update({f'{side}_{name}': value for name, value in force_audit.items()})
         h_source = y_source = operating_point.in_plane_force_source or source
@@ -2906,7 +2955,8 @@ class XV15WingPylonPolar:
 
 def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=None, illustrative_rotor_flow=False,
                            body_velocity_mode='calculate', takeoff=None, use_phase1_thrust=False,
-                           pitch_audit=None, legacy_level_pitch=True, allow_assumed_hy=True):
+                           pitch_audit=None, legacy_level_pitch=True, allow_assumed_hy=True,
+                           hy_mode=None, allow_illustrative_hy=False):
     """Heading-aligned inertial plane. Lift points toward up at gamma = 0.
 
     V_air = V_ground - V_wind. Gamma = atan2(up, forward). With nose-up
@@ -3031,7 +3081,7 @@ def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=No
         rotor_flow, input_audit, rotor_missing = calculate_xv15_rotor_flow(
             rotor_flow, aircraft, beta, pitch, forward, up, density, rotor_mast_angles_deg=mast_angles,
             mast_angle_source='90° minus the rotor nacelle angle in Phase 2', temperature_c=environment.temperature,
-            cg_airspeed_mps=spatial_speed)
+            cg_airspeed_mps=spatial_speed, in_plane_mode=hy_mode, allow_illustrative_hy=allow_illustrative_hy)
         row.update(input_audit)
         row['rotor_flow_missing_inputs'] = ', '.join(rotor_missing)
         if not builtin_spatial_flow:
@@ -3045,7 +3095,7 @@ def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=No
         _, input_audit, _ = calculate_xv15_rotor_flow(
             transition_rotor_inputs(state, aircraft, environment=environment), aircraft, beta, pitch, forward,
             up, density, rotor_mast_angles_deg=mast_angles, temperature_c=environment.temperature,
-            cg_airspeed_mps=spatial_speed)
+            cg_airspeed_mps=spatial_speed, in_plane_mode=hy_mode, allow_illustrative_hy=allow_illustrative_hy)
         row.update(input_audit)
         row['rotor_flow_input_note'] = ('Provider supplies C_RF and μ for wing correction. '
                                        'Reported external airflow uses the Phase 2 scenario.')
@@ -3558,7 +3608,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                         conversion_duration_s=None, body_rate_mode=None, body_rates_rad_s=None,
                         body_rate_mode_source='', illustrative_hub_offsets_m=None,
                         body_velocity_mode=None, body_velocity_mode_source='',
-                        pitch_mode=None, fixed_test_pitch_deg=None, pitch_mode_source=''):
+                        pitch_mode=None, fixed_test_pitch_deg=None, pitch_mode_source='',
+                        hy_mode=None, allow_illustrative_hy=False):
     """Integrate available forces or evaluate an explicit constant-velocity schedule.
 
     A rotor_flow_provider(state, environment) may supply XV15RotorInputs or
@@ -3572,11 +3623,19 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     calculate. Use skip to disable the projection and its dependent loads.
     An existing pitch_attitude_deg selects user pitch. Opt into nasa-trim or
     fixed-test with pitch_mode, or use off to leave pitch unavailable.
+    Select equation H/Y or a31-reference display. Omit hy_mode to retain
+    the legacy provider precedence for explicitly supplied rotor forces.
     """
+    if hy_mode is not None and hy_mode not in PHASE2_HY_MODES:
+        raise ValueError('Phase 2 H/Y mode must be equation or a31-reference')
+    if allow_illustrative_hy:
+        if hy_mode == 'a31-reference':
+            raise ValueError('Illustrative H/Y inputs require equation mode')
+        hy_mode = 'equation'
     explicit_pitch_mode = pitch_mode is not None
     pitch_mode, constant_pitch = select_transition_pitch(pitch_mode, pitch_attitude_deg, fixed_test_pitch_deg)
     legacy_level_pitch = pitch_mode == 'off' and not explicit_pitch_mode
-    allow_assumed_hy = pitch_mode == 'user'
+    allow_assumed_hy = pitch_mode == 'user' and hy_mode is None
     if body_velocity_mode is None:
         body_velocity_mode = 'calculate'
         body_velocity_mode_source = body_velocity_mode_source or 'TMPE default'
@@ -3668,7 +3727,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     trajectory_status = (PRESCRIBED_TRANSITION if prescribed else
                          'ILLUSTRATIVE / SOFTWARE-TEST ONLY' if demonstration else 'NOT ADVANCED')
     result = dict(final_state=state, elapsed_s=0.0, requested_s=duration_s, rows=[], simplified=polar is None,
-                  status='UNAVAILABLE', reason='', first_blocker='', prescribed=prescribed, force_advanced_axes=())
+                  status='UNAVAILABLE', reason='', first_blocker='', prescribed=prescribed, force_advanced_axes=(),
+                  hy_mode=hy_mode)
     if demonstration:
         if nasa:
             result['force_model'] = 'Planar rotor-force projection, NASA wing-pylon lift/drag and weight.'
@@ -3701,6 +3761,7 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                                                     'PHASE 1 RETAINED STATE'),
                        phase2_requested_mode=('PRESCRIBED KINEMATIC' if prescribed else
                                               'ILLUSTRATIVE PLANAR FORCE DEMONSTRATION' if wants_demo else 'STRICT PHYSICS'),
+                       phase2_hy_mode=hy_mode or 'legacy', phase2_allow_illustrative_hy=allow_illustrative_hy,
                        body_velocity_mode=body_velocity_mode.upper(),
                        body_velocity_mode_source=body_velocity_mode_source or 'TMPE Python argument',
                        prescribed_state_axes='forward; right; up' if prescribed else '',
@@ -3893,6 +3954,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
         if skip_body_velocity:
             preflight.update(transition_body_velocity_audit((None, None, None), BODY_VELOCITY_SKIP_REASON))
             preflight.update(skipped_transition_rotor_audit())
+        if hy_mode == 'a31-reference':
+            preflight.update(XV15_TRIM_BENCHMARK['a31_hy_reference']())
         preflight.update(six_dof_status='UNAVAILABLE', six_dof_reason=PHASE2_ATTITUDE_BLOCKER)
         preflight['first_physics_blocker'] = transition_blocker_audit(preflight, start_blocker=start_blocker)
         result['preflight_audit'] = preflight
@@ -3950,9 +4013,10 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
         row.update(transition_wing_forces(state, aircraft, environment, polar, rotor_flow=rotor_flow,
                                          illustrative_rotor_flow=demonstration and illustrative_rotor_flow,
                                          body_velocity_mode=body_velocity_mode, takeoff=takeoff,
-                                         use_phase1_thrust=demonstration or legacy and not prescribed,
+                                         use_phase1_thrust=demonstration or allow_illustrative_hy or legacy and not prescribed,
                                          pitch_audit=pitch_audit, legacy_level_pitch=legacy_level_pitch,
-                                         allow_assumed_hy=allow_assumed_hy))
+                                         allow_assumed_hy=allow_assumed_hy, hy_mode=hy_mode,
+                                         allow_illustrative_hy=allow_illustrative_hy))
         row.update(transition_state_audit(state, environment, start_audit, time))
         if not use_rotor_provider:
             row['body_rates_status'] = row['body_rate_input_status']
@@ -4022,6 +4086,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
             row['phase2_force_balance_role'] = 'AVAILABLE FOR DEMONSTRATION'
         row.update(force_balance_status='UNAVAILABLE' if balance_reason else 'CALCULATED',
                    force_balance_reason=balance_reason, first_force_blocker=first_force_blocker)
+        if hy_mode == 'a31-reference':
+            row.update(XV15_TRIM_BENCHMARK['a31_hy_reference'](row, ground_elevation_m=environment.altitude))
         if not prescribed and time == 0:
             row.update(trajectory_status=retained_start, trajectory_source=retained_start)
         if result['force_advanced_axes']:
@@ -4791,6 +4857,9 @@ def report_transition_csvs(result, checkpoints, audit_path):
         'left_rotor_calibration', 'right_rotor_calibration', 'left_rotor_source', 'right_rotor_source',
         'cl', 'cd', 'aero_source', 'aero_validation',
     )
+    checkpoint_fields += ('phase2_hy_mode',)
+    if result.get('hy_mode') == 'a31-reference':
+        checkpoint_fields += XV15_TRIM_BENCHMARK['A31_HY_FIELDS']
     if 'conversion' in result:
         checkpoint_fields += (
             'conversion_status', 'conversion_duration_s', 'conversion_elapsed_s', 'conversion_reason',
@@ -4884,7 +4953,9 @@ def report_transition_csvs(result, checkpoints, audit_path):
     rotor_run_fields = ('phase2_force_balance_role', 'phase1_axial_projection_role', 'phase2_assumptions',
                         'body_velocity_mode', 'body_velocity_status', 'body_velocity_reason',
                         *PHASE2_PITCH_FIELDS,
-                        'blocker_rotor', 'blocker_cg')
+                        'blocker_rotor', 'blocker_cg', 'phase2_hy_mode', 'phase2_allow_illustrative_hy')
+    if result.get('hy_mode') == 'a31-reference':
+        rotor_run_fields += XV15_TRIM_BENCHMARK['A31_HY_FIELDS']
     rotor_fields = ('phase2_time_s', 'rotor_side', 'rotor_model', 'trajectory_status', 'trajectory_source',
                     *(name for name, _ in rotor_columns),
                     'advance_ratio', 'advance_ratio_status', 'advance_ratio_source', 'advance_ratio_reason',
@@ -5350,7 +5421,7 @@ def report_run_footer(takeoff, transition, polar):
     assumptions_text = '; '.join(dict.fromkeys(assumptions)) if assumptions else 'illustrative force assumptions'
     print('\nDEMO ONLY — UNVALIDATED')
     print(f'{advanced}; {assumptions_text}.')
-    print('Omitted physics: rotor H/Y and induced inflow; wake effects and validated aircraft dynamics are excluded.')
+    print('The planar demonstration omits installed wake loads and full aircraft dynamics.')
 
 
 def report_run_summary(transition, takeoff, end_angles):
@@ -5443,6 +5514,8 @@ def report_status_summary(takeoff, transition, polar, *, verbose=False):
             print(f"{side.title()} thrust blocker — {rotor['reason']}")
     if not evaluated:
         print('Phase 2 rotor flow — NOT EVALUATED')
+        if transition.get('hy_mode') == 'equation':
+            print('H/Y equation mode — NOT EVALUATED')
     elif 'rotor_radius_m' in row:
         geometry = [('Radius (m)', 'rotor_radius_m'), ('Blades per rotor', 'rotor_blade_count'),
                     ('Solidity', 'rotor_solidity')]
@@ -5470,15 +5543,19 @@ def report_status_summary(takeoff, transition, polar, *, verbose=False):
             print('RPM — XML-SOURCED / HELD FIXED (design hover input)')
         if row.get('rotor_flow_status'):
             print(f"Rotor inputs for wing AoA correction — {row['rotor_flow_status']}")
-        print('H/Y forces')
-        print_report_table(('Rotor', 'H-bar (N)', 'Y-bar (N)', 'H (N)', 'Y (N)', 'C_RF', 'C_RF status'), [
-            (side.title(), *(report_cell(row.get(key)) for key in (
-                f'{side}_rotor_h_bar_n', f'{side}_rotor_y_bar_n', f'{side}_rotor_h_n', f'{side}_rotor_y_n',
-                f'c_rf_{side}')), row.get(f'{side}_force_coefficient_status', ''))
-            for side in ('left', 'right')])
-        if any(illustrative_rotor_status(row.get(f'{side}_rotor_{force}_status'))
-               for side in ('left', 'right') for force in ('h', 'y')):
-            print('Selected H/Y include illustrative or assumed values. See per-rotor statuses in the CSV.')
+        if transition.get('hy_mode') != 'a31-reference':
+            print('H/Y equation mode — NASA CR-166536' if transition.get('hy_mode') == 'equation' else 'H/Y forces')
+            print_report_table(('Rotor', 'H-bar (N)', 'Y-bar (N)', 'H (N)', 'H status', 'Y (N)', 'Y status',
+                                'C_RF', 'C_RF status'), [
+                (side.title(), report_cell(row.get(f'{side}_rotor_h_bar_n')), report_cell(row.get(f'{side}_rotor_y_bar_n')),
+                 report_cell(row.get(f'{side}_rotor_h_n')), row.get(f'{side}_rotor_h_status', ''),
+                 report_cell(row.get(f'{side}_rotor_y_n')), row.get(f'{side}_rotor_y_status', ''),
+                 report_cell(row.get(f'c_rf_{side}')), row.get(f'{side}_force_coefficient_status', ''))
+                for side in ('left', 'right')])
+    if transition.get('hy_mode') == 'a31-reference':
+        time = row['phase2_time_s']
+        print('\nA-31 REFERENCE DISPLAY' + (f' | Phase 2 t = {time:g} s' if time is not None else ''))
+        XV15_TRIM_BENCHMARK['report_a31_hy_reference'](row)
 
     print('\nWING/AERO STATUS')
     if polar is None:
@@ -5595,6 +5672,10 @@ def main(argv=None):
                         help='prescribe initial height above ground; force demo can inherit an airborne Phase 1 fixture')
     parser.add_argument('--trim-benchmark', action='store_true',
                         help='compare the standalone TR-1195-1 p. A-31 trim point')
+    parser.add_argument('--phase2-hy-mode', '--transition-hy-mode', choices=PHASE2_HY_MODES,
+                        help='calculate per-rotor H/Y from CR-166536 (default) or display the fixed A-31 reference')
+    parser.add_argument('--phase2-illustrative-hy', action='store_true',
+                        help='allow illustrative equation inputs, including held Phase 1 thrust, with unvalidated status')
     wing_model = parser.add_mutually_exclusive_group()
     wing_model.add_argument('--transition-polar', type=Path,
                             help='wing coefficient CSV with header alpha_deg,cl,cd; diagnostic in strict mode')
@@ -5616,6 +5697,11 @@ def main(argv=None):
     parser.add_argument('--nacelle-schedule', nargs='+', default=[],
                         metavar='LEFT:RIGHT', help='untimed illustrative angle pairs in degrees; provisional range 0–90')
     args = parser.parse_args(argv)
+    if args.phase2_illustrative_hy and args.phase2_hy_mode == 'a31-reference':
+        parser.error('--phase2-illustrative-hy requires equation H/Y mode')
+    hy_mode = args.phase2_hy_mode
+    if hy_mode is None and (not args.illustrative_rotor_flow or args.phase2_illustrative_hy):
+        hy_mode = 'equation'
     pitch_mode = args.transition_pitch_mode
     user_pitch = args.transition_pitch_deg
     fixed_test_pitch = args.transition_fixed_test_pitch_deg
@@ -5627,9 +5713,8 @@ def main(argv=None):
     except ValueError as exc:
         parser.error(str(exc))
     if args.trim_benchmark:
-        benchmark = runpy.run_path(str(PROJECT_DIR / 'xv15_trim_benchmark.py'))
         aircraft = Aircraft()
-        benchmark['report_xv15_trim_benchmark'](aircraft, XV15RotorInputs, XV15RotorOperatingPoint,
+        XV15_TRIM_BENCHMARK['report_xv15_trim_benchmark'](aircraft, XV15RotorInputs, XV15RotorOperatingPoint,
                                                 XV15InPlaneState, calculate_xv15_rotor_flow, XV15_LATERAL_MAST_TILT_DEG,
                                                 XV15_MAST_TILT_SOURCE, blade_inputs=xv15_gtrs_blade_inputs(aircraft))
         return
@@ -5926,7 +6011,8 @@ def main(argv=None):
                                          force_demonstration=force_demonstration,
                                          body_velocity_mode=body_velocity_mode,
                                          body_velocity_mode_source=body_velocity_mode_source,
-                                         conversion_duration_s=args.conversion_duration)
+                                         conversion_duration_s=args.conversion_duration, hy_mode=hy_mode,
+                                         allow_illustrative_hy=args.phase2_illustrative_hy)
     except ValueError as exc:
         parser.error(str(exc))
     audit_rows = transition['rows'] or [transition['preflight_audit']]

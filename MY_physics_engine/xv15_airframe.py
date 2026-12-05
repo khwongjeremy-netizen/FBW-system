@@ -288,6 +288,9 @@ def calculate_local_wing_wake(audit, velocity, density, mast_deg, rotor_induced_
         # Deck-specific approximation only: CR-166535 I-3 gives K0=1.6.
         # Fig. A4-1 supplies geometry/sign context, not this multiplier or a footprint.
         local_induced = rotor_induced * WING_WAKE_VELOCITY_FACTOR
+        local_u, local_w = u + local_induced * sin_mast, w - local_induced * cos_mast
+        speed_xz = math.hypot(local_u, local_w)
+        pressure = 0.5 * density * speed_xz ** 2
         audit[f'{side}_wing_wake_model_status'] = 'APPROXIMATION — GTRS K0=1.6'
         audit[f'{side}_wing_wake_model_source'] = 'CR-166535 p. I-3; CR-166536 Fig. A4-1 geometry/signs only'
         pressures.append(pressure)
@@ -305,11 +308,8 @@ def calculate_local_wing_wake(audit, velocity, density, mast_deg, rotor_induced_
                      pylon_interference_status='CALCULATED MAGNITUDE',
                      pylon_interference_reason='Body force requires its report direction convention')
     elif pressures:
-        audit.update(wing_local_wake_status='APPROXIMATE LOCAL FLOW',
-                     wing_local_wake_reason='No report-derived immersed footprint; GTRS K0=1.6 is deck-specific',
-                     pylon_interference_drag_n=audit['pylon_interference_area_m2'] * sum(pressures) / 2,
-                     pylon_interference_status='CALCULATED MAGNITUDE',
-                     pylon_interference_reason='Body force requires its report direction convention')
+        audit.update(wing_local_wake_status='PARTIAL LOCAL FLOW',
+                     wing_local_wake_reason='Requires the other rotor induced velocity for paired loads')
 
 
 def calculate_spinner_pylon(audit, velocity, density, mast_deg, rotor_induced_mps):

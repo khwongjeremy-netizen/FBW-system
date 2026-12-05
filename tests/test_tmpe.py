@@ -1279,6 +1279,152 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertEqual(first['phase2_motion_mode'], 'NOT ADVANCED')
         self.assertEqual(first['trajectory_status'], 'PHASE 1 RETAINED STATE')
 
+    def test_phase2_equations_recalculate_each_rotor_and_report_new_missing_input(self):
+        seen = []
+        blade_state = tmpe.XV15InPlaneState(
+            source='Synthetic per-step equation test', lift_slope_per_rad=5,
+            cs0=0, cs1=0, cs2=.4, cc1=0, cc2=0, profile_drag_factor=.05, h_lambda_coefficient=.25,
+            inflow_distribution=2, coning_rad=0, longitudinal_flap_rad=.1,
+            lateral_cyclic_mast_rad=0, longitudinal_cyclic_mast_rad=0,
+            tip_loss_factor=.9, ground_effect_factor=.8, washout=.25, side_by_side_factor=.05, tandem_factor=0,
+        )
+
+        def rotor_inputs(state, _environment):
+            step = len(seen)
+            seen.append((state.left_nacelle_angle_deg, state.right_nacelle_angle_deg))
+            left = tmpe.replace(blade_state, induced_inflow=None if step == 2 else .08 + .01 * step,
+                                lateral_flap_rad=.3 + .05 * step, h_inflow_c1_per_rotor=.2)
+            right = tmpe.replace(blade_state, induced_inflow=.1 + .01 * step,
+                                 lateral_flap_rad=None if step == 1 else .4,
+                                 h_inflow_c1_per_rotor=.3 if step < 2 else None)
+            return tmpe.XV15RotorInputs(
+                'Synthetic rotor input fixture', body_velocity_mps=(12 + step, 0, -1),
+                body_rates_rad_s=(0, 0, 0), lateral_mast_tilt_deg=0,
+                left=tmpe.XV15RotorOperatingPoint(565, 123, 999, -999, in_plane_state=left),
+                right=tmpe.XV15RotorOperatingPoint(565, 123, 999, -999, in_plane_state=right),
+            )
+
+        start = dict(
+            prescribed_start_angles_deg=(80, 70), prescribed_velocity_mps=(12, 0, 0),
+            prescribed_start_height_m=20, pitch_attitude_deg=0, rotor_flow_provider=rotor_inputs,
+            hy_mode='equation',
+        )
+        result = tmpe.simulate_transition(self.takeoff, self.aircraft, self.environment,
+                                          self.polar, .2, .1, (60, 50), **start)
+        self.assertEqual(seen, [(80, 70), (70, 60), (60, 50)])
+        self.assertEqual(result['elapsed_s'], .2)
+        delta3 = math.tan(math.radians(-15))
+        for step, row in enumerate(result['rows']):
+            left_induced = .08 + .01 * step
+            if step == 2:
+                left_induced, iterations, status, _ = tmpe.calculate_xv15_induced_inflow(
+                    thrust_n=123, dn_n=row['left_in_plane_dn_n'], mu=row['mu_left'],
+                    lambda_zero=row['left_in_plane_lambda_zero'], tip_loss_factor=.9,
+                    ground_effect_factor=.8, washout=.25, side_by_side_factor=.05, tandem_factor=0,
+                )
+                self.assertEqual(status, 'CONVERGED')
+                self.assertEqual(row['left_in_plane_induced_inflow_status'], status)
+                self.assertEqual(row['left_in_plane_induced_iteration_count'], iterations)
+            for side, induced, lateral_flap, coefficient in (
+                ('left', left_induced, .3 + .05 * step, .2),
+                ('right', .1 + .01 * step, None if step == 1 else .4, .3 if step < 2 else None),
+            ):
+                self.assertEqual(row[f'{side}_in_plane_induced_inflow'], induced)
+                if lateral_flap is None:
+                    self.assertIsNone(row[f'{side}_rotor_h_n'])
+                    self.assertIsNone(row[f'{side}_rotor_y_n'])
+                    self.assertIn('b-bar1', row[f'{side}_rotor_h_bar_n_reason'])
+                    self.assertIn('b-bar1', row[f'{side}_rotor_y_bar_n_reason'])
+                else:
+                    scale = row[f'{side}_in_plane_q6_n']
+                    inflow = induced + row[f'{side}_in_plane_lambda_zero']
+                    coupling = delta3 * 8 * .4 * inflow**2 / 9
+                    expected_y = scale * (.4 * (lateral_flap - 2 * (2 * induced) / 3) - coupling * .1)
+                    self.assertAlmostEqual(row[f'{side}_rotor_y_n'], expected_y)
+                    if coefficient is None:
+                        self.assertIsNone(row[f'{side}_rotor_h_n'])
+                        self.assertIn('C₁R/L', row[f'{side}_rotor_h_bar_n_reason'])
+                    else:
+                        drag = .05 * math.hypot(1, 4 * inflow / 3)
+                        expected_h = scale * (.4 * .1 - coefficient * inflow * 1.5 * .1
+                                              + coupling * lateral_flap + drag * 4 * row[f'mu_{side}'] / 3)
+                        self.assertAlmostEqual(row[f'{side}_rotor_h_n'], expected_h)
+            self.assertIsNone(row['net_forward_n'])
+            self.assertIsNone(row['net_up_n'])
+
+        seen.clear()
+        practice = tmpe.simulate_transition(self.takeoff, self.aircraft, self.environment,
+                                            self.polar, .2, .1, (60, 50),
+                                            allow_illustrative_hy=True, **start)['rows'][-1]
+        self.assertIsNotNone(practice['right_rotor_h_n'])
+        self.assertIn('ILLUSTRATIVE', practice['right_rotor_h_status'])
+        self.assertIn('UNVALIDATED', practice['right_rotor_h_status'])
+        self.assertEqual(practice['left_rotor_h_n'], result['rows'][-1]['left_rotor_h_n'])
+
+    def test_cli_hy_modes_keep_missing_loads_out_of_strict_force_balance(self):
+        label = 'NASA report GTRS trim reference — not a transition force prediction.'
+        for mode in ('equation', 'a31-reference'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                output = io.StringIO()
+                audit = Path(directory) / 'audit.csv'
+                args = ['--rotor-model', 'unsupported', '--duration', '1', '--transition-duration', '.2',
+                        '--transition-strict', '--transition-start-height-m', '1524',
+                        '--transition-start-velocity', f'{80 * 1852 / 3600}:0:0',
+                        '--transition-pitch-deg', '0', '--transition-end', '75:75',
+                        '--transition-flaps', '40:25', '--phase2-hy-mode', mode, '--transition-audit', str(audit)]
+                with patch('builtins.input', side_effect=['', '0', '', '', '']), contextlib.redirect_stdout(output):
+                    tmpe.main(args)
+                with audit.open(newline='') as stream:
+                    row, = csv.DictReader(stream)
+                report_files = {file.name for file in Path(directory).rglob('*.csv')}
+                self.assertEqual(report_files, {'audit.csv', 'stage2_checkpoints.csv', 'stage2_blockers.csv',
+                                                'stage2_rotors.csv', 'stage2_aero.csv'})
+                self.assertEqual(row['phase2_hy_mode'], mode)
+                self.assertEqual(row['phase2_motion_mode'], 'NOT ADVANCED')
+                self.assertEqual(row['net_forward_n'], '')
+                self.assertEqual(row['net_up_n'], '')
+                for side in ('left', 'right'):
+                    self.assertEqual(float(row[f'{side}_nacelle_deg']), 75)
+                    self.assertEqual(row[f'{side}_rotor_h_n'], '')
+                    self.assertEqual(row[f'{side}_rotor_y_n'], '')
+                if mode == 'equation':
+                    self.assertNotIn(label, output.getvalue())
+                    self.assertIn('H/Y equation mode', output.getvalue())
+                    self.assertFalse(row.get('a31_reference_h_n'))
+                    self.assertIn('C₁R/L', row['left_nasa_in_plane_missing_inputs'])
+                else:
+                    self.assertIn(label, output.getvalue())
+                    self.assertEqual(row['a31_reference_label'], label)
+                    self.assertIn('condition mismatch', row['a31_reference_match_status'].lower())
+                    self.assertIn('rpm', row['a31_reference_match_reason'].lower())
+                    for condition in ('80 kt', '75° nacelle / 15° mast', '13,000 lb', '5,000 ft',
+                                      '589 rpm', '40° flap', '25° flaperon'):
+                        self.assertIn(condition, row['a31_reference_condition'])
+                    for axis, lbf, newtons in (('h', 147.18, 654.7), ('y', 29.77, 132.4)):
+                        self.assertEqual(float(row[f'a31_reference_{axis}_lbf']), lbf)
+                        self.assertAlmostEqual(float(row[f'a31_reference_{axis}_n']), newtons, delta=.05)
+
+    def test_a31_condition_match_checks_both_rotors_and_available_settings(self):
+        reference = tmpe.XV15_TRIM_BENCHMARK['a31_hy_reference']
+        at_reference = dict(spatial_airspeed_mps=80 * 1852 / 3600, mass_kg=13000 * .45359237,
+                            height_agl_m=24, flap_deg=40, flaperon_deg=25, left_nacelle_deg=75,
+                            right_nacelle_deg=75, left_beta_m_deg=15, right_beta_m_deg=15,
+                            left_rotor_rpm=589, right_rotor_rpm=589)
+
+        def compare(row):
+            return reference(row, ground_elevation_m=1500)
+
+        self.assertEqual(compare(at_reference)['a31_reference_match_status'], 'condition match')
+        for overrides, reason in (
+            (dict(right_rotor_rpm=565), 'Right rotor speed'),
+            (dict(flaperon_deg=None), 'Flaperon unavailable'),
+            (dict(height_agl_m=1524), 'MSL altitude'),
+        ):
+            with self.subTest(overrides=overrides):
+                result = compare(at_reference | overrides)
+                self.assertEqual(result['a31_reference_match_status'], 'condition mismatch')
+                self.assertIn(reason, result['a31_reference_match_reason'])
+
     def test_user_pitch_mode_preserves_legacy_pitch_input_and_airflow(self):
         start = dict(prescribed_velocity_mps=(12, 3, 2), prescribed_start_height_m=20)
         legacy = self.transition(pitch_attitude_deg=-6, **start)
@@ -1881,13 +2027,11 @@ class NASAFlowTransitionTests(unittest.TestCase):
 
         audit = evaluate(tmpe.replace(state, tandem_factor=0))
         self.assertEqual(audit['in_plane_tandem_factor'], 0)
-        self.assertEqual(audit['in_plane_induced_convergence_status'], 'UNAVAILABLE')
-        self.assertEqual(audit['in_plane_induced_convergence_reason'],
-                         'Supply a sourced operating λ_i. Fig. A1-3 iteration is disabled.')
-        self.assertIsNone(audit['in_plane_induced_iteration_count'])
 
-        measured = evaluate(tmpe.replace(state, induced_inflow=.03))
+        measured = evaluate(tmpe.replace(state, tandem_factor=0, induced_inflow=.03))
+        self.assertEqual(measured['in_plane_induced_inflow'], .03)
         self.assertEqual(measured['in_plane_induced_convergence_status'], 'PROVIDED / NOT ITERATED')
+        self.assertIsNone(measured['in_plane_induced_iteration_count'])
         inflow, iterations, status, _ = tmpe.calculate_xv15_induced_inflow(
             thrust_n=thrust, dn_n=dn, mu=mu, lambda_zero=lambda_zero, tip_loss_factor=state.tip_loss_factor,
             ground_effect_factor=state.ground_effect_factor, washout=state.washout,
@@ -1895,6 +2039,9 @@ class NASAFlowTransitionTests(unittest.TestCase):
         )
         self.assertEqual(status, 'CONVERGED')
         self.assertGreater(iterations, 0)
+        self.assertEqual(audit['in_plane_induced_convergence_status'], status)
+        self.assertEqual(audit['in_plane_induced_iteration_count'], iterations)
+        self.assertAlmostEqual(audit['in_plane_induced_inflow'], inflow)
         total = lambda_zero + inflow
         q3 = thrust / (2 * state.tip_loss_factor**2 * dn)
         q5 = .6 * q3**1.5 / (q3 + 8 * mu**2)

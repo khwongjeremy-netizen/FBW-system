@@ -19,8 +19,76 @@ COMMON_PRINTED = dict(h_lbf='147.18', y_lbf='29.77', tip_speed_fps='902.1', tip_
 TRIM_ROTORS = dict(left=dict(COMMON_PRINTED, thrust_lbf='4520.48', induced_velocity_fps='13.6777'),
                    right=dict(COMMON_PRINTED, thrust_lbf='4520.47', induced_velocity_fps='13.6776'))
 FT_M = .3048  # International foot.
-LBF_N = .45359237 * 9.80665  # International pound and standard gravity.
+LB_KG = .45359237  # International pound.
+LBF_N = LB_KG * 9.80665  # Standard gravity.
 SLUG_FT3_KG_M3 = LBF_N / FT_M**4  # One slug = lbf s²/ft.
+MPS_PER_KNOT = 1852 / 3600
+
+A31_HY_LABEL = 'NASA report GTRS trim reference — not a transition force prediction.'
+A31_HY_CONDITION = (
+    f"{float(TRIM['airspeed_kt']):g} kt | {float(TRIM['nacelle_deg']):g}° nacelle / "
+    f"{float(TRIM['mast_deg']):g}° mast | {float(TRIM['gross_weight_lb']):,.0f} lb | "
+    f"{float(TRIM['altitude_ft']):,.0f} ft | {float(TRIM['rpm']):g} rpm | "
+    f"{TRIM['flap_deg']}° flap | {TRIM['flaperon_deg']}° flaperon"
+)
+
+
+def _a31_condition_match(row, ground_elevation_m):
+    """Compare the listed benchmark conditions against the Phase 2 scenario."""
+    def finite(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+    height = row.get('height_agl_m')
+    altitude = height + ground_elevation_m if finite(height) and finite(ground_elevation_m) else None
+    checks = [
+        ('True airspeed', row.get('spatial_airspeed_mps'), 'airspeed_kt', MPS_PER_KNOT, 'kt'),
+        ('Gross weight', row.get('mass_kg'), 'gross_weight_lb', LB_KG, 'lb'),
+        ('MSL altitude', altitude, 'altitude_ft', FT_M, 'ft'),
+        ('Flap', row.get('flap_deg'), 'flap_deg', 1, '°'),
+        ('Flaperon', row.get('flaperon_deg'), 'flaperon_deg', 1, '°'),
+    ]
+    for side in ('left', 'right'):
+        checks.extend((
+            (f'{side.title()} nacelle', row.get(f'{side}_nacelle_deg'), 'nacelle_deg', 1, '°'),
+            (f'{side.title()} mast', row.get(f'{side}_beta_m_deg'), 'mast_deg', 1, '°'),
+            (f'{side.title()} rotor speed', row.get(f'{side}_rotor_rpm'), 'rpm', 1, 'rpm'),
+        ))
+    differences = []
+    for label, actual, key, factor, unit in checks:
+        expected = float(TRIM[key])
+        if not finite(actual):
+            differences.append(f'{label} unavailable')
+        elif not math.isclose(actual, expected * factor, rel_tol=1e-12, abs_tol=1e-12):
+            differences.append(f'{label} {actual / factor:.8g} {unit}, reference {expected:g} {unit}')
+    return ('condition mismatch', ' | '.join(differences)) if differences else ('condition match', '')
+
+
+def a31_hy_reference(row=None, *, ground_elevation_m=None):
+    """Return display metadata for the fixed, per-rotor mast-axis H/Y reference."""
+    match, reason = (None, '') if row is None else _a31_condition_match(row, ground_elevation_m)
+    h_lbf, y_lbf = (float(COMMON_PRINTED[key]) for key in ('h_lbf', 'y_lbf'))
+    return dict(a31_reference_label=A31_HY_LABEL,
+                a31_reference_source=f'NASA CR-166537, {TRIM_SOURCE}',
+                a31_reference_condition=A31_HY_CONDITION,
+                a31_reference_h_lbf=h_lbf, a31_reference_y_lbf=y_lbf,
+                a31_reference_h_n=h_lbf * LBF_N, a31_reference_y_n=y_lbf * LBF_N,
+                a31_reference_match_status=match, a31_reference_match_reason=reason)
+
+
+A31_HY_FIELDS = tuple(a31_hy_reference())
+
+
+def report_a31_hy_reference(reference=None):
+    reference = a31_hy_reference() if reference is None else reference
+    print(reference['a31_reference_label'])
+    print(reference['a31_reference_source'])
+    print(reference['a31_reference_condition'])
+    print(f"Per rotor in local mast axes — H = {reference['a31_reference_h_lbf']:.2f} lbf "
+          f"({reference['a31_reference_h_n']:.1f} N), Y = {reference['a31_reference_y_lbf']:.2f} lbf "
+          f"({reference['a31_reference_y_n']:.1f} N)")
+    if reference['a31_reference_match_status']:
+        reason = reference['a31_reference_match_reason']
+        print(reference['a31_reference_match_status'] + (f' — {reason}' if reason else ''))
 
 
 def evaluate_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_plane_state_type, calculate_rotor_flow,
@@ -109,8 +177,8 @@ def report_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_p
     result = evaluate_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_plane_state_type, calculate_rotor_flow,
                                          lateral_mast_tilt_deg, lateral_mast_tilt_source, blade_inputs=blade_inputs)
     print(f'XV-15 TRIM BENCHMARK — {TRIM_SOURCE}')
-    print('GTRS model trim reference | XV-15 flight validation UNVALIDATED')
-    print('80.00 kt | 75.0° nacelle / 15.00° mast | 13,000.0 lb | 589.00 rpm | flap/flaperon 40°/25°')
+    print(A31_HY_LABEL)
+    print(A31_HY_CONDITION)
     print(f"Density {result['density_kg_m3']:.6f} kg/m³ from {TRIM['density_slug_ft3']} slug/ft³. "
           'Speed of sound uses the printed outside air temperature of 15.00°C.')
     radius = '' if result['radius_m'] is None else f"{result['radius_m']:.6g} m"
