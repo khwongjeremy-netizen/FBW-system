@@ -3673,7 +3673,7 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
         if nasa:
             result['force_model'] = 'Planar rotor-force projection, NASA wing-pylon lift/drag and weight.'
         else:
-            wing_model = 'constant CL/CD' if polar is None else 'user polar'
+            wing_model = 'constant illustrative CL/CD' if polar is None else 'user polar'
             result['force_model'] = f'Held Phase 1 axial thrust, wing lift/drag ({wing_model}) and weight in a planar balance.'
     coefficient_audit = transition_thrust_coefficient_audit(takeoff)
     fixture = takeoff.get('external_force_provider', False) or any(
@@ -3804,8 +3804,10 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
             flap, flaperon = polar.flap_pair
             assumptions.append(f'Wing lookup holds flap/flaperon at {flap:g}°/{flaperon:g}°.')
     start_audit['phase2_assumptions'] = ' '.join(assumptions)
-    start_audit['selected_ct_application'] = ('Phase 1 model. Phase 2 uses held thrust for the illustrative planar demonstration.'
-                                               if demonstration else 'Phase 1 model. Held values are retained as diagnostics.')
+    start_audit['selected_ct_application'] = (
+        'Phase 1 model. Left/right thrust values are held from Phase 1 for the axial projection. '
+        + ('The projection supplies the illustrative planar balance.' if demonstration and not nasa else
+           'The projection is diagnostic only.'))
     start_blocker = conversion['reason'] if conversion is not None else ''
     supported_handoff = not (fixture or reduced_phase1_loads) and takeoff['motion']['takeoff_status'] == 'AIRBORNE'
     result['supported_handoff'] = supported_handoff
@@ -3836,8 +3838,10 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
         preflight = dict(coefficient_audit | start_audit, **transition_environment_audit(environment),
                          audit_record='PREFLIGHT ONLY', phase2_time_s=None, simulation_time_s=retained_handoff.elapsed_s,
                          first_force_blocker=result['first_blocker'],
-                         phase2_motion_mode='NOT ADVANCED', trajectory_status=result['retained_start'], force_advanced_axes='',
+                         phase2_motion_mode='NOT ADVANCED', force_advanced_axes='',
+                         trajectory_status=result['retained_start'], trajectory_source=result['retained_start'],
                          phase2_force_balance_role='UNAVAILABLE FOR MOTION',
+                         phase1_axial_projection_role='DIAGNOSTIC ONLY',
                          rotor_model=takeoff['rotor_model'], mass_kg=takeoff['takeoff_mass_kg'],
                          aircraft_transition_status='UNAVAILABLE', force_balance_status='NOT EVALUATED',
                          force_balance_reason=result['reason'],
@@ -3863,8 +3867,11 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
             preflight.update(phase2_requested_start_forward_mps=vx, phase2_requested_start_right_mps=vy,
                              phase2_requested_start_up_mps=vz)
         for side in ('left', 'right'):
+            rotor = takeoff[side]
             preflight.update({f'{side}_{key}': value for key, value in (
-                ('thrust_n', takeoff[side]['value']),
+                ('thrust_n', rotor['value']),
+                ('rotor_source', rotor.get('source') or rotor['reason']),
+                ('rotor_calibration', rotor.get('source_status', rotor.get('calibration_status', 'UNAVAILABLE'))),
                 ('rotor_rpm', rpm), ('rotor_rpm_status', HELD_HOVER_RPM_STATUS if rpm is not None else 'UNAVAILABLE'),
                 ('rotor_rpm_source', f'rotor.xml: {HOVER_RPM_XML_PATH}'),
                 ('hub_u_body_mps', None), ('hub_v_body_mps', None), ('hub_w_body_mps', None),
@@ -4065,7 +4072,7 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                         body_rates_rad_s=following_rates)
         result['force_advanced_axes'] = ('forward', 'vertical')
         row.update(phase2_motion_mode='FORCE-BASED / PLANAR DEMONSTRATION', phase2_force_balance_role='MOTION INPUT',
-                   trajectory_status=trajectory_status, trajectory_source=trajectory_source, force_advanced_axes='forward; vertical',
+                   force_advanced_axes='forward; vertical',
                    state_update_dt_s=dt, state_update_status='PLANAR CONSTANT-ACCELERATION DEMONSTRATION')
         time = next_time
     return result
@@ -4145,15 +4152,21 @@ def compact_aero_reason(row):
     return 'NASA-corrected wing AoA unavailable. Missing or invalid ' + details.split(', ', 1)[0]
 
 
-def report_nacelle_conversion(conversion):
+def report_nacelle_conversion(conversion, total_end_s):
     print('\nNACELLE CONVERSION — PRESCRIBED SCHEDULE')
     print(CONVERSION_STATE_ASSUMPTION)
     if conversion['checkpoints']:
-        print('Conversion checkpoints at the start, near every 2.5 s on the timestep grid, and at the end.')
-        columns = (('Elapsed (s)', 'conversion_time_s'), ('Nac L (deg)', 'left_nacelle_deg'),
-                   ('Nac R (deg)', 'right_nacelle_deg'))
-        print_report_table([label for label, _ in columns],
-                           [tuple(report_cell(row[key]) for _, key in columns) for row in conversion['checkpoints']])
+        duration = conversion['elapsed_s']
+        start, end = conversion['checkpoints'][0], conversion['checkpoints'][-1]
+        angle_keys = ('left_nacelle_deg', 'right_nacelle_deg')
+        start_angles = tuple(start[key] for key in angle_keys)
+        end_angles = tuple(end[key] for key in angle_keys)
+        midpoint = duration / 2
+        middle_angles = nacelle_angles_at_time(start_angles, end_angles, midpoint, duration)
+        print(f'Total run time — {total_end_s - duration:.6g} to {total_end_s:.6g} s')
+        samples = ((0, *start_angles), (midpoint, *middle_angles), (duration, *end_angles))
+        print_report_table(('Conversion time (s)', 'Nac L (deg)', 'Nac R (deg)'),
+                           [tuple(map(report_cell, row)) for row in samples])
 
 
 def report_phase2_missing_data(result, row):
@@ -4193,14 +4206,16 @@ def report_phase2_missing_data(result, row):
     conversion = result.get('conversion')
     start_blocker = row.get('blocker_initial_state', '')
     supported_handoff = result['supported_handoff']
+    height_source = row['phase2_start_height_source']
+    inherited_height = height_source == 'PHASE 1 RETAINED STATE'
     start = []
-    if ('positive height AGL' in start_blocker
-            or not supported_handoff and row['phase2_start_height_source'] == 'PHASE 1 RETAINED STATE'):
-        start.append(('Start height AGL', 'establish the forward-flight handoff', 'source not found',
+    if 'positive height AGL' in start_blocker or (not supported_handoff and inherited_height):
+        start.append(('Start height AGL', 'establish a physically supported handoff',
+                      row['phase1_handoff_model_status'] if inherited_height else height_source,
                       'Supply a supported height with --transition-start-height-m.'))
     if not supported_handoff and row['phase2_start_velocity_source'] == 'PHASE 1 RETAINED STATE':
-        start.append(('Start velocity', 'establish ground-relative motion and airflow', 'source not found',
-                      'Supply forward/right/up velocity with --transition-start-velocity.'))
+        start.append(('Start velocity', 'establish physically supported motion and airflow', row['phase1_handoff_model_status'],
+                      'Supply supported forward/right/up velocity with --transition-start-velocity.'))
     if conversion and conversion['status'] == 'BLOCKED':
         start.append(('Starting nacelle angles', 'initialize conversion', 'geometry.xml',
                       'Supply left/right angles with --transition-start.'))
@@ -4289,13 +4304,14 @@ def report_phase2_pitch(row):
 
 def report_timed_transition(result, audit_path=None, *, verbose=False, show_pitch=True):
     conversion = result.get('conversion')
-    if conversion is None:
-        print('\nPHASE 2 — TIMED TRANSITION')
-    else:
-        print('\nPHASE 2 — FORWARD FLIGHT')
     rows = result['rows']
     checkpoints = transition_checkpoints(rows)
     audit = rows[-1] if rows else result['preflight_audit']
+    if conversion is None:
+        print('\nPHASE 2 — TIMED TRANSITION')
+    else:
+        report_nacelle_conversion(conversion, (rows[0] if rows else audit)['simulation_time_s'])
+        print('\nPHASE 2 — FORWARD FLIGHT')
     mode = {'PRESCRIBED KINEMATIC': 'PRESCRIBED', 'ILLUSTRATIVE PLANAR FORCE DEMONSTRATION': 'ILLUSTRATIVE',
             'STRICT PHYSICS': 'STRICT'}[audit['phase2_requested_mode']]
     elapsed = result['elapsed_s']
@@ -4350,13 +4366,12 @@ def report_timed_transition(result, audit_path=None, *, verbose=False, show_pitc
             print(blocker)
     report_phase2_missing_data(result, audit)
     if verbose:
-        if conversion:
-            report_nacelle_conversion(conversion)
         report_phase2_details(result, audit)
     if checkpoints:
         print('\nPHASE 2 CHECKPOINTS')
         print('Start, every 2.5 s, and end, using nearest evaluated timesteps.')
-        columns = (('t (s)', 'phase2_time_s'), ('Nac L (deg)', 'left_nacelle_deg'),
+        columns = (('Flight time (s)', 'phase2_time_s'), ('Total run (s)', 'simulation_time_s'),
+                   ('Nac L (deg)', 'left_nacelle_deg'),
                    ('Nac R (deg)', 'right_nacelle_deg'), ('AGL (m)', 'height_agl_m'),
                    ('Pitch (deg)', 'pitch_attitude_deg'),
                    ('Fwd (m/s)', 'forward_velocity_mps'), ('Up (m/s)', 'vertical_velocity_mps'),
@@ -4772,6 +4787,9 @@ def report_transition_csvs(result, checkpoints, audit_path):
         'phase2_start_acceptance_status', 'phase1_handoff_model_status', 'prescribed_state_axes', 'phase2_assumptions',
         'longitudinal_3dof_status', 'six_dof_status', 'aircraft_transition_status',
         *(f'blocker_{group}' for group, _ in PHASE2_BLOCKER_GROUPS),
+        'phase1_axial_projection_role', 'selected_ct_application',
+        'left_rotor_calibration', 'right_rotor_calibration', 'left_rotor_source', 'right_rotor_source',
+        'cl', 'cd', 'aero_source', 'aero_validation',
     )
     if 'conversion' in result:
         checkpoint_fields += (
@@ -4927,20 +4945,31 @@ def report_transition_csvs(result, checkpoints, audit_path):
 
 def report_final_state(transition, takeoff):
     state = transition['final_state']
+    audit = transition['rows'][-1] if transition['rows'] else transition['preflight_audit']
     if transition['elapsed_s'] > 0 and transition.get('prescribed'):
         phase = 'PHASE 2 (PRESCRIBED KINEMATIC DEMONSTRATION)'
+        motion_source = 'Prescribed constant-velocity trajectory.'
     elif transition['elapsed_s'] > 0:
         phase = 'PHASE 2 (ILLUSTRATIVE DEMONSTRATION)'
+        motion_source = 'Forward and vertical values calculated by the illustrative planar force model. Right values held at the start state.'
     elif transition['retained_start'] == 'PHASE 2 INITIAL STATE RETAINED':
         phase = 'PHASE 2 (INITIAL STATE RETAINED)'
+        motion_source = 'Phase 2 start state retained.'
     elif takeoff['elapsed_s'] > 0:
         phase = 'PHASE 1 (RETAINED STATE)'
+        motion_source = f"Inherited from Phase 1 ({audit['phase1_handoff_model_status']})."
     else:
         phase = 'PHASE 1 (INITIAL STATE RETAINED)'
+        motion_source = 'Phase 1 initial state retained.'
     print(f'\nFINAL STATE — {phase}')
+    print('Position and velocity — ' + motion_source)
+    if audit['phase2_start_nacelle_source'] == 'PRESCRIBED CONVERSION TARGET':
+        print('Nacelles — prescribed conversion targets.')
     values = (state.height_agl_m, state.forward_distance_m, state.lateral_distance_m,
-              state.forward_velocity_mps, state.lateral_velocity_mps, state.vertical_velocity_mps)
-    print_report_table(('AGL (m)', 'Fwd dist (m)', 'Right dist (m)', 'Fwd (m/s)', 'Right (m/s)', 'Up (m/s)'),
+              state.forward_velocity_mps, state.lateral_velocity_mps, state.vertical_velocity_mps,
+              state.left_nacelle_angle_deg, state.right_nacelle_angle_deg, state.elapsed_s)
+    print_report_table(('AGL (m)', 'Fwd dist (m)', 'Right dist (m)', 'Fwd (m/s)', 'Right (m/s)', 'Up (m/s)',
+                        'Nac L (deg)', 'Nac R (deg)', 'Total run (s)'),
                        [tuple(map(report_cell, values))])
 
 
@@ -5368,41 +5397,6 @@ def report_run_summary(transition, takeoff, end_angles):
 def report_takeoff_summary(result, duration_s):
     balance, motion = result['balance'], result['motion']
     print('\nPHASE 1 — HELICOPTER TAKEOFF')
-    # Print run-specific footer at the end of the takeoff summary
-    # (Assumes 'takeoff', 'transition', and 'polar' are available in the calling context)
-    # Uncomment and adapt as needed in your main reporting flow:
-    # report_run_footer(takeoff, transition, polar)
-    balance, motion = result['balance'], result['motion']
-    print('\nPHASE 1 — HELICOPTER TAKEOFF')
-    # Print run-specific footer at the end of the takeoff summary
-    # (Assumes 'takeoff', 'transition', and 'polar' are available in the calling context)
-    # Uncomment and adapt as needed in your main reporting flow:
-    # report_run_footer(takeoff, transition, polar)
-    balance, motion = result['balance'], result['motion']
-    
-
-    # Print run-specific footer at the end of the takeoff summary
-    # (Assumes 'takeoff', 'transition', and 'polar' are available in the calling context)
-    # Uncomment and adapt as needed in your main reporting flow:
-    # report_run_footer(takeoff, transition, polar)
-    balance, motion = result['balance'], result['motion']
-    balance, motion = result['balance'], result['motion']
-    
-
-    # Print run-specific footer at the end of the takeoff summary
-    # (Assumes 'takeoff', 'transition', and 'polar' are available in the calling context)
-    # Uncomment and adapt as needed in your main reporting flow:
-    # report_run_footer(takeoff, transition, polar)
-    balance, motion = result['balance'], result['motion']
-    balance, motion = result['balance'], result['motion']
-    
-
-    # Print run-specific footer at the end of the takeoff summary
-    # (Assumes 'takeoff', 'transition', and 'polar' are available in the calling context)
-    # Uncomment and adapt as needed in your main reporting flow:
-    # report_run_footer(takeoff, transition, polar)
-    balance, motion = result['balance'], result['motion']
-    print('\nPHASE 1 — HELICOPTER TAKEOFF')
     print(f"Phase 1 elapsed: {result['elapsed_s']:.6g} / {duration_s:.6g} s")
     print(f"TAKEOFF STATUS         : {motion['takeoff_status']}")
     print(f"Retained state — {motion['height_agl_m']:.4g} m AGL, {motion['vertical_velocity_mps']:.4g} m/s up")
@@ -5555,14 +5549,6 @@ def report_run_inputs(aircraft, environment, takeoff, phase1_s, phase2_s, dt, en
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='TMPE :: XV-15 HELICOPTER TAKEOFF')
-    # ...existing code...
-    if args.verbose:
-        flow = calculate_aoa(state, environment, aircraft.wing_incidence_deg)
-        report_details(environment, aircraft, wing_aerodynamics(flow))
-        report_aoa(state, aircraft, wing_aerodynamics(flow))
-
-    report_run_footer(result, transition, polar)
     parser = argparse.ArgumentParser(description='TMPE :: XV-15 HELICOPTER TAKEOFF')
     parser.add_argument('-v', '--verbose', action='store_true',
                         help='show detailed checkpoints, model inputs, assumptions, equations and secondary AoA trace')

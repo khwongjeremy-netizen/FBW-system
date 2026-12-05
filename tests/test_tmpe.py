@@ -864,8 +864,16 @@ class DefaultCollectiveTests(unittest.TestCase):
         self.assertIn('finite number', text)
         self.assertIn('outside provisional-software bounds', text)
         self.assertIn('Interactive Phase 2 prompt (No)', text)
+        self.assertEqual(text.count('PHASE 1 — HELICOPTER TAKEOFF'), 1)
+        _, conversion = text.split('NACELLE CONVERSION — PRESCRIBED SCHEDULE', 1)
+        conversion, _ = conversion.split('PHASE 2 — FORWARD FLIGHT', 1)
+        self.assertEqual([line.split() for line in conversion.splitlines() if line.lstrip()[:1].isdigit()],
+                         [['0', '90', '90'], ['6', '45', '45'], ['12', '0', '0']])
         self.assertIn('Phase 2 — ILLUSTRATIVE / COMPLETED', text)
         self.assertIn('Forward-flight elapsed — 0.5 / 0.5 s', text)
+        _, checkpoints = text.split('PHASE 2 CHECKPOINTS', 1)
+        self.assertIn('Flight time (s)', checkpoints)
+        self.assertIn('Total run (s)', checkpoints)
         self.assertIn('Axes advanced — forward and vertical (up)', text)
         self.assertRegex(text, r'(?im)^Force model — .*wing')
         self.assertNotIn('STRICT-MODE GATE', text)
@@ -881,10 +889,13 @@ class DefaultCollectiveTests(unittest.TestCase):
         self.assertEqual(first['phase2_start_nacelle_source'], 'PRESCRIBED CONVERSION TARGET')
         self.assertEqual(first['phase1_handoff_model_status'], 'ILLUSTRATIVE / SOFTWARE FIXTURE')
         self.assertEqual(first['phase2_start_acceptance_status'], 'ACCEPTED')
+        self.assertEqual((float(first['phase2_time_s']), float(first['simulation_time_s'])), (0, 17))
+        self.assertEqual(first['trajectory_status'], 'PHASE 1 RETAINED STATE')
+        self.assertEqual(first['state_update_status'], 'PLANAR CONSTANT-ACCELERATION DEMONSTRATION')
         self.assertEqual(first['height_agl_m'], first['phase1_handoff_height_agl_m'])
         self.assertEqual(first['vertical_velocity_mps'], first['phase1_handoff_up_mps'])
         self.assertEqual(float(first['phase1_handoff_left_nacelle_deg']), 90)
-        self.assertEqual(float(first['left_nacelle_deg']), 0)
+        self.assertEqual({(float(row['left_nacelle_deg']), float(row['right_nacelle_deg'])) for row in rows}, {(0, 0)})
         for side in ('left', 'right'):
             self.assertAlmostEqual(float(first[f'{side}_thrust_coefficient']), .011)
             self.assertEqual(final[f'{side}_rotor_h_n'], '')
@@ -899,6 +910,8 @@ class DefaultCollectiveTests(unittest.TestCase):
         self.assertNotIn('Phase 2 assumptions', text)
         self.assertEqual(final['trajectory_status'], 'ILLUSTRATIVE / SOFTWARE-TEST ONLY')
         self.assertEqual(final['aircraft_transition_status'], 'UNAVAILABLE')
+        self.assertIn('SOFTWARE TEST', final['aero_coefficient_source'])
+        self.assertEqual(final['aero_validation'], 'UNVALIDATED')
 
     def test_decline_preserves_unavailable_aircraft_model(self):
         for answer in ('no', ''):
@@ -943,6 +956,8 @@ class DefaultCollectiveTests(unittest.TestCase):
         self.assertEqual(prompts.call_count, 14)
         self.assertIn('Interactive Phase 2 prompt (Yes)', text)
         self.assertIn('Phase 1 elapsed: 5 / 5 s', text)
+        self.assertEqual(text.count('PHASE 1 — HELICOPTER TAKEOFF'), 1)
+        self.assertLess(text.index('NACELLE CONVERSION — PRESCRIBED SCHEDULE'), text.index('PHASE 2 — FORWARD FLIGHT'))
         self.assertIn('Retained state — 9.809 m AGL', text)
         self.assertIn('Phase 1 trajectory — ILLUSTRATIVE / SOFTWARE FIXTURE', text)
         self.assertIn('Phase 2 — STRICT / BLOCKED', text)
@@ -953,6 +968,8 @@ class DefaultCollectiveTests(unittest.TestCase):
         self.assertEqual(row['phase2_requested_mode'], 'STRICT PHYSICS')
         self.assertEqual(row['phase2_motion_mode'], 'NOT ADVANCED')
         self.assertEqual(row['phase2_start_acceptance_status'], 'REJECTED')
+        self.assertEqual(row['phase2_time_s'], '')
+        self.assertEqual(float(row['simulation_time_s']), 17)
         self.assertIn('Axes advanced — none', text)
         _, gate = text.split('STRICT-MODE GATE\n', 1)
         gate, _ = gate.split('\n\n', 1)
@@ -2130,6 +2147,8 @@ class TimedTransitionTests(unittest.TestCase):
             self.assertEqual(prompts.call_count, 9)
             with audit.open(newline='') as stream:
                 rows = list(csv.DictReader(stream))
+            with (Path(directory) / 'audit_reports' / 'stage2_checkpoints.csv').open(newline='') as stream:
+                final_checkpoint = list(csv.DictReader(stream))[-1]
             report_files = {file.relative_to(directory).as_posix() for file in Path(directory).rglob('*.csv')}
             self.assertEqual(report_files, {'audit.csv', 'polar.csv', 'audit_reports/stage2_checkpoints.csv',
                                            'audit_reports/stage2_blockers.csv', 'audit_reports/stage2_rotors.csv',
@@ -2151,6 +2170,12 @@ class TimedTransitionTests(unittest.TestCase):
         self.assertEqual(rows[-1]['trajectory_status'], 'ILLUSTRATIVE / SOFTWARE-TEST ONLY')
         self.assertEqual(rows[-1]['phase2_mode_source'], '--transition-force-demo')
         self.assertEqual(rows[-1]['aircraft_transition_status'], 'UNAVAILABLE')
+        self.assertEqual(final_checkpoint['phase1_axial_projection_role'], 'ILLUSTRATIVE MOTION INPUT')
+        self.assertIn('held from Phase 1', final_checkpoint['selected_ct_application'])
+        self.assertIn('ILLUSTRATIVE', final_checkpoint['left_rotor_calibration'])
+        self.assertEqual((float(final_checkpoint['cl']), float(final_checkpoint['cd'])), (.5, .25))
+        self.assertEqual(final_checkpoint['aero_source'], str(polar_path))
+        self.assertEqual(final_checkpoint['aero_validation'], 'UNVALIDATED')
         self.assertEqual(len(rows), 26)
         report = output.getvalue()
         headings = ('RUN SUMMARY', 'PHASE 1 — HELICOPTER TAKEOFF', 'PHASE 2 — FORWARD FLIGHT', 'RUN STATUS',
