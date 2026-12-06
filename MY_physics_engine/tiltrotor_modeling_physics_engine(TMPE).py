@@ -2802,10 +2802,23 @@ class XV15WingPylonPolar:
 
     @classmethod
     def load(cls, flap_pair):
+        def read_tables(coefficient):
+            path = DATA_DIR / f'xv15_wing_pylon_{coefficient}_lookup.csv'
+            blocks = {}
+            with path.open(encoding='utf-8', newline='') as stream:
+                for row in csv.DictReader(stream):
+                    row_flaps = (float(row['flap_deg']), float(row['flaperon_deg']))
+                    if row_flaps != flap_pair:
+                        continue
+                    mach_range = (float(row['mach_min']), float(row['mach_max']))
+                    key = (row['source_table'], row['printed_page'], float(row['beta_m_deg']),
+                           row_flaps, mach_range)
+                    value = row[f'{coefficient}_wp']
+                    blocks.setdefault(key, {})[float(row['alpha_w_deg'])] = float(value) if value else None
+            return tuple((*key, values) for key, values in blocks.items())
+
         data = runpy.run_path(str(DATA_DIR / 'xv15_wing_pylon_data.py'))
-        lift, drag = (tuple(block for block in data[name] if block[3] == flap_pair)
-                      for name in ('LIFT_TABLES', 'DRAG_TABLES'))
-        return cls(flap_pair, lift, drag, data.get('ROTOR_WING_INDUCTION'))
+        return cls(flap_pair, read_tables('cl'), read_tables('cd'), data.get('ROTOR_WING_INDUCTION'))
 
     def rotor_flow_correction(self, beta_deg, rotor_flow):
         """Return the p. 25 wing AoA correction in radians, with its input audit."""

@@ -204,17 +204,18 @@ the initial evaluation when used without the new rate options.
 ## NASA CR-166536 wing-pylon coefficients
 
 Strict and prescribed kinematic modes default to the freestream wing-pylon
-model. The force demonstration defaults to constant wing coefficients. The source file holds
-dimensionless `C_LWP` and `C_DWP` values in separate table columns, each
-with its NASA table, printed page, mast angle, flap/flaperon pair and Mach
-interval or exact Mach. Each column maps `alpha_W` in degrees to the
-transcribed coefficient or `None` for unavailable cells. The 20 supplied
+model. The force demonstration defaults to constant wing coefficients. The CSVs
+hold dimensionless `C_LWP` and `C_DWP` values. Each row records one source
+cell with its NASA table, printed page, mast angle, flap/flaperon pair, Mach
+bounds and `alpha_W` in degrees. Equal Mach bounds identify a single Mach
+column. Unavailable coefficients are blank. The 20 supplied
 screenshots cover pp. B-32–B-51. The lift and drag coefficients come from
 Tables 4-I–4-IV, pp. B-34–B-44. The other screenshots cover stability
 derivatives, spinner and wake constants, stabilizer downwash, moments and
 zero-lift slopes. The report describes wind-tunnel-based coefficients up to
 stall and approximations above stall (pp. 26–27).
-[Source data](../MY_physics_engine/data%28v.2%29/xv15_wing_pylon_data.py) ·
+[Lift CSV](../MY_physics_engine/data%28v.2%29/xv15_wing_pylon_cl_lookup.csv) ·
+[Drag CSV](../MY_physics_engine/data%28v.2%29/xv15_wing_pylon_cd_lookup.csv) ·
 [NASA CR-166536](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf)
 
 - **Mast angle.** TMPE uses 90° for vertical nacelles and 0° for forward.

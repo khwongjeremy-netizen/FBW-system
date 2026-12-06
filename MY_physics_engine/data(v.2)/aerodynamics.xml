@@ -9,7 +9,11 @@
     <drag_compressibility_corrections figure="12" location="printed p. 32 / PDF p. 36" mach_cases="0-0.2; 0.4; 0.5; 0.6"/>
     <large_negative_angle_lift figure="10" location="printed p. 30 / PDF p. 34" alpha_range_deg="-100 to 0" flap_flaperon="40/25"/>
     <large_angle_drag figure="13" location="printed p. 33 / PDF p. 37" alpha_range_deg="-100 to +100"/>
-    <numerical_lookup_arrays status="partially_transcribed" file="xv15_wing_pylon_data.py" location="NASA CR-166536 Appendix B, Tables 4-I–4-IV, pp. B-34–B-44">The project transcription preserves the printed wing-pylon CL and CD grids and their missing cells. Isolated nacelle polar arrays remain unavailable.</numerical_lookup_arrays>
+    <numerical_lookup_arrays status="transcribed" location="NASA CR-166536 Appendix B, Tables 4-I–4-IV, pp. B-34–B-44">
+      <lift file="xv15_wing_pylon_cl_lookup.csv"/>
+      <drag file="xv15_wing_pylon_cd_lookup.csv"/>
+      <note>The CSVs preserve the printed wing-pylon grids and their missing cells. Isolated nacelle polar arrays remain unavailable.</note>
+    </numerical_lookup_arrays>
   </wing_pylon_coefficients>
   <pitching_moment_coefficient source="S4" status="transcribed" definition="Cm_WP = f(beta_m, delta_F)" location="NASA CR-166536 pp. A-53 and A-70–A-71, Table 4-VIII p. B-51" file="../xv15_airframe.py"><note>Cm_WP is chosen at CL_WP approximately zero. NASA CR-166535 I-9 identifies the same lookup as dimensionless, consistent with the calculation on A-70.</note></pitching_moment_coefficient>
   <horizontal_stabilizer source="S4" status="curve_metadata_only" figure_lift="15" figure_drag="16" location="printed pp. 36-37 / PDF pp. 40-41">
