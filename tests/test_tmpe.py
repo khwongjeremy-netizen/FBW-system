@@ -661,7 +661,8 @@ class GroundStartTests(unittest.TestCase):
         # Field elevation and the two phase durations are independent inputs.
         with patch('builtins.input', side_effect=['', '', '', '', '500', '5', '2']) as prompts:
             with contextlib.redirect_stdout(output):
-                tmpe.main(['--verbose', '--rotor-model', 'prototype-fixed-ct', '--transition-force-demo'])
+                tmpe.main(['--verbose', '--rotor-model', 'prototype-fixed-ct', '--transition-force-demo',
+                           '--transition-aero', 'constants'])
         self.assertEqual(prompts.call_count, 7)
         text = output.getvalue()
         self.assertIn('helicopter-mode vertical takeoff', text)
@@ -838,21 +839,22 @@ class CollectiveCLITests(unittest.TestCase):
 
 class DefaultCollectiveTests(unittest.TestCase):
     def run_default(self, collective_answers, phase2_answers, flight_duration='2', airflow_answers=('',),
-                    pitch_answers=('',)):
+                    pitch_answers=('',), extra=()):
         output = io.StringIO()
         answers = ([''] * 5 + collective_answers + ['5', flight_duration] + phase2_answers +
                    ['', *airflow_answers, *pitch_answers])
         with tempfile.TemporaryDirectory() as directory:
             audit = Path(directory) / 'audit.csv'
             with patch('builtins.input', side_effect=answers) as prompts, contextlib.redirect_stdout(output):
-                tmpe.main(['--transition-audit', str(audit)])
+                tmpe.main(['--transition-audit', str(audit), *extra])
             with audit.open(newline='') as stream:
                 rows = list(csv.DictReader(stream))
         return output.getvalue(), prompts, rows
 
     def test_normal_execution_opt_in_and_pitch_validation(self):
         text, prompts, rows = self.run_default(['maybe', 'yes', 'nan', 'inf', '21', '6', '6'],
-                                               ['maybe', 'No'], flight_duration='.5')
+                                               ['maybe', 'No'], flight_duration='.5',
+                                               extra=('--transition-aero', 'constants'))
         self.assertIn('Enable illustrative collective testing?', prompts.call_args_list[5].args[0])
         self.assertEqual([call.args[0] for call in prompts.call_args_list[-5:-3]],
                          ['Use strict physics for Phase 2? [y/n]: '] * 2)
@@ -912,6 +914,15 @@ class DefaultCollectiveTests(unittest.TestCase):
         self.assertEqual(final['aircraft_transition_status'], 'UNAVAILABLE')
         self.assertIn('SOFTWARE TEST', final['aero_coefficient_source'])
         self.assertEqual(final['aero_validation'], 'UNVALIDATED')
+
+    def test_interactive_demo_defaults_to_nasa_coefficients(self):
+        output, _, rows = self.run_default(['yes', '6', '6'], ['no'], '.1')
+        row, = rows
+        self.assertEqual(row['aero_selected_model'], 'nasa')
+        self.assertEqual(row['cl'], '')
+        self.assertEqual(row['cd'], '')
+        self.assertIn('NASA CR-166536 Appendix B wing-pylon lookup', output)
+        self.assertIn('CL — unavailable', output)
 
     def test_decline_preserves_unavailable_aircraft_model(self):
         for answer in ('no', ''):
@@ -1862,6 +1873,27 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertIn('no matching band', trace['cd_lookup_mach_band'])
         self.assertEqual(trace['cd_lookup_reason'], reason)
 
+    def test_nasa_aoa_bracket_requires_a_shared_mach_band(self):
+        flaps = (0, 0)
+        first = ('4-I', 'B-34', 0, flaps, (0, .2), {0: .3})
+        second = ('4-I', 'B-35', 0, flaps, (.1, .3), {10: .9})
+        drag = ('4-III', 'B-40', 0, flaps, (0, .2), {0: .1, 10: .3})
+        polar = tmpe.XV15WingPylonPolar(flaps, (first, second), (drag,))
+        trace = {}
+        selected, reason = polar.evaluate(5, 0, .15, allow_partial=True, trace=trace)
+        self.assertEqual(selected[0], [None, .2])
+        self.assertIn('no common Mach band', reason)
+        self.assertEqual(trace['cl_lookup_kind'], 'unavailable')
+        self.assertEqual(trace['cd_lookup_kind'], 'interpolated')
+
+        shared_band = (*second[:4], first[4], second[5])
+        polar = tmpe.replace(polar, lift_tables=(first, shared_band))
+        selected, reason = polar.evaluate(5, 0, .15, allow_partial=True, trace=trace)
+        self.assertAlmostEqual(selected[0][0], .6)
+        self.assertIn('B-34', trace['cl_lookup_source'])
+        self.assertIn('B-35', trace['cl_lookup_source'])
+        self.assertEqual(reason, '')
+
     def test_prescribed_phase2_keeps_wing_lift_when_drag_lookup_is_unavailable(self):
         self.environment.windspeed = 0
         polar = tmpe.XV15WingPylonPolar.load((20, 12.5))
@@ -1929,7 +1961,7 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertIsNotNone(no_coverage['rows'][0]['wing_alpha_deg'])
         self.assertIsNone(no_coverage['rows'][0]['cl'])
         self.assertIsNone(no_coverage['rows'][0]['net_up_n'])
-        self.assertIn('no uniquely defined AoA rows', no_coverage['reason'])
+        self.assertIn('Mach outside supported bands', no_coverage['reason'])
 
         self.assertIsNotNone(self.polar.evaluate(60, 0, .05)[0])
         coefficients, reason = self.polar.evaluate(60, 4, .05)
@@ -2049,10 +2081,35 @@ class NASAFlowTransitionTests(unittest.TestCase):
             tmpe.report_tip_mach(row, evaluated=True)
         report = output.getvalue()
         self.assertIn('M_tip = ΩR/a', report)
-        self.assertIn('177.4411 m/s', report)
+        self.assertIn('Aircraft airspeed Vₜ — 177.4411 m/s', report)
         self.assertIn('340.2923 m/s', report)
-        self.assertRegex(report, r'Shaft tip Mach +0\.662445 +0\.662445')
-        self.assertRegex(report, r'Advancing tip Mach +0\.843048 +0\.843048')
+        self.assertRegex(report, r'Rotational-only tip Mach +0\.662445 +0\.662445')
+        self.assertRegex(report, r'Combined tip Mach estimate +0\.843048 +0\.843048')
+
+    def test_combined_tip_mach_uses_nasa_mast_angle_and_air_relative_speed(self):
+        point = tmpe.XV15RotorOperatingPoint(rpm=565)
+        inputs = tmpe.XV15RotorInputs(
+            'Tip Mach fixture', body_rates_rad_s=(0, 0, 0), left=point, right=point,
+        )
+        shaft_tip_speed = (565 * 2 * math.pi / 60) * (25 * .3048 / 2)
+        sound_speed = math.sqrt(1.4 * 287.05 * 288.15)
+        airspeed = 40
+        for mast, expected_speed in (
+            (0, shaft_tip_speed + airspeed),
+            (45, math.sqrt(shaft_tip_speed**2 + airspeed**2 + math.sqrt(2) * shaft_tip_speed * airspeed)),
+            (90, math.hypot(shaft_tip_speed, airspeed)),
+        ):
+            with self.subTest(mast=mast):
+                _, row, _ = tmpe.calculate_xv15_rotor_flow(
+                    inputs, self.aircraft, mast, None, None, None, 1.225,
+                    temperature_c=15, cg_airspeed_mps=airspeed,
+                )
+                self.assertAlmostEqual(row['left_rotor_shaft_tip_speed_mps'], shaft_tip_speed)
+                self.assertAlmostEqual(row['left_rotor_tip_mach'], expected_speed / sound_speed)
+        _, hover, _ = tmpe.calculate_xv15_rotor_flow(
+            inputs, self.aircraft, 0, None, None, None, 1.225, temperature_c=15, cg_airspeed_mps=0,
+        )
+        self.assertAlmostEqual(hover['left_rotor_tip_mach'], shaft_tip_speed / sound_speed)
 
     def test_wind_azimuth_uses_mirrored_hub_flow_and_preserves_undefined_direction(self):
         point = tmpe.XV15RotorOperatingPoint(rpm=565)
@@ -2348,7 +2405,7 @@ class TimedTransitionTests(unittest.TestCase):
             polar_path = Path(directory) / 'polar.csv'
             polar_path.write_text('alpha_deg,cl,cd\n-180,0.5,0.25\n180,0.5,0.25\n')
             audit = Path(directory) / 'audit.csv'
-            flags = ['--rotor-model', 'prototype-fixed-ct', '--transition-polar', str(polar_path),
+            flags = ['--rotor-model', 'prototype-fixed-ct', '--transition-aero', 'user', '--transition-polar', str(polar_path),
                      '--transition-force-demo', '--transition-start-height-m', '20',
                      '--transition-start-velocity', '15:0:0',
                      '--transition-audit', str(audit), '--conversion-duration', '3.17', '--transition-end', '45:90',
@@ -2464,7 +2521,7 @@ class TimedTransitionTests(unittest.TestCase):
         self.assertIn('SKIP', summary)
         self.assertIn('Force-based advancement is blocked', output.getvalue())
         self.assertIn('CG airspeed uses the ground-velocity and wind vectors directly.', output.getvalue())
-        self.assertRegex(output.getvalue(), r'Advancing tip Mach +0\.662764 +0\.662764')
+        self.assertRegex(output.getvalue(), r'Combined tip Mach estimate +0\.662764 +0\.662764')
 
     def test_cli_fixed_test_pitch_records_selection_and_rejects_invalid_inputs(self):
         output = io.StringIO()
@@ -2500,7 +2557,7 @@ class TimedTransitionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             audit = Path(directory) / 'audit.csv'
             flags = ['--rotor-model', 'prototype-fixed-ct', '--duration', '1', '--transition-duration', '.2',
-                     '--transition-force-demo', '--transition-start-height-m', '20',
+                     '--transition-force-demo', '--transition-aero', 'constants', '--transition-start-height-m', '20',
                      '--transition-start-velocity', '12:0:0', '--transition-pitch-deg', '0',
                      '--transition-body-rate-mode', 'prescribed', '--transition-body-rates-deg-s', '6:-3:9',
                      '--transition-demo-hub-offsets-m', '2:-3:-1:3:4:-2',
@@ -2535,6 +2592,34 @@ class TimedTransitionTests(unittest.TestCase):
                     first = next(csv.DictReader(stream))
                 self.assertEqual(prompts.call_count, 5)
                 self.assertEqual(first['phase2_mode_source'], flag)
+
+    def test_cli_nasa_demo_records_each_coefficient_source_per_evaluation(self):
+        common = ['--transition-force-demo', '--rotor-model', 'prototype-fixed-ct', '--prototype-ct', '.012',
+                  '--duration', '1', '--conversion-duration', '2', '--transition-duration', '.2',
+                  '--transition-start-height-m', '20', '--transition-start-velocity', '25:0:0',
+                  '--transition-end', '45:45', '--transition-pitch-deg', '5']
+        for flags, expected in (([], 'unavailable'), (['--transition-aero', 'nasa', '--illustrative-rotor-flow'], 'interpolated')):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory:
+                audit = Path(directory) / 'audit.csv'
+                output = io.StringIO()
+                with patch('builtins.input', side_effect=[''] * 5), contextlib.redirect_stdout(output):
+                    tmpe.main([*common, *flags, '--transition-audit', str(audit)])
+                with (audit.parent / 'audit_reports' / 'stage2_aero.csv').open(newline='') as stream:
+                    rows = list(csv.DictReader(stream))
+            report = output.getvalue().split('WING/AERO STATUS', 1)[1]
+            self.assertEqual({row['aero_selected_model'] for row in rows}, {'nasa'})
+            self.assertEqual({row['cl_lookup_kind'] for row in rows}, {expected})
+            self.assertEqual({row['cd_lookup_kind'] for row in rows}, {expected})
+            self.assertEqual(report.count('Phase 2 t = '), len(rows))
+            if expected == 'unavailable':
+                self.assertEqual(len(rows), 1)
+                self.assertEqual((rows[0]['cl'], rows[0]['cd']), ('', ''))
+                self.assertTrue(rows[0]['cl_lookup_reason'])
+            else:
+                self.assertGreater(len(rows), 1)
+                self.assertIn('Table 4-II', rows[0]['cl_lookup_source'])
+                self.assertIn('Table 4-IV', rows[0]['cd_lookup_source'])
+                self.assertIn('NASA table interpolation', report)
                 self.assertEqual(first['phase2_requested_mode'], 'ILLUSTRATIVE PLANAR FORCE DEMONSTRATION')
                 if flag == '--illustrative-rotor-flow':
                     for side in ('left', 'right'):

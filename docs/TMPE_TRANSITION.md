@@ -59,7 +59,8 @@ CSV label the inherited state and distinguish held, assumed and unavailable
 loads. The trajectory is for software testing and XV-15 performance remains
 unvalidated.
 The legacy `--illustrative-transition` flag selects the software-test wing
-coefficients. The `--illustrative-rotor-flow` legacy fixture assumes
+coefficients along with the demonstration. Use `--transition-aero constants`
+to select just that coefficient source. The `--illustrative-rotor-flow` legacy fixture assumes
 `H = Y = 0` per rotor when using USER pitch and CALCULATE airflow. Its
 assumptions are visible in the reports. The NASA lookup still requires valid
 table coverage.
@@ -203,9 +204,10 @@ the initial evaluation when used without the new rate options.
 
 ## NASA CR-166536 wing-pylon coefficients
 
-Strict and prescribed kinematic modes default to the freestream wing-pylon
-model. The force demonstration defaults to constant wing coefficients. The CSVs
-hold dimensionless `C_LWP` and `C_DWP` values. Each row records one source
+The command line defaults to NASA wing-pylon coefficients in every Phase 2
+motion mode. The force demonstration needs both available wing coefficients and
+the other inputs for its planar force balance. The CSVs hold dimensionless
+`C_LWP` and `C_DWP` values. Each row records one source
 cell with its NASA table, printed page, mast angle, flap/flaperon pair, Mach
 bounds and `alpha_W` in degrees. Equal Mach bounds identify a single Mach
 column. Unavailable coefficients are blank. The 20 supplied
@@ -217,6 +219,19 @@ stall and approximations above stall (pp. 26–27).
 [Lift CSV](../MY_physics_engine/data%28v.2%29/xv15_wing_pylon_cl_lookup.csv) ·
 [Drag CSV](../MY_physics_engine/data%28v.2%29/xv15_wing_pylon_cd_lookup.csv) ·
 [NASA CR-166536](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf)
+
+For a short software demonstration with both NASA tables, accept the five
+environment defaults at the prompts. This uses illustrative rotor inputs and
+a NASA coefficient lookup. Check `WING/AERO STATUS` for the CL and CD source
+pages and interpolation details.
+
+```sh
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' \
+  --transition-force-demo --transition-aero nasa --illustrative-rotor-flow \
+  --rotor-model prototype-fixed-ct --prototype-ct .012 --duration 1 \
+  --conversion-duration 2 --transition-duration .5 --transition-pitch-deg 5 \
+  --transition-start-height-m 20 --transition-start-velocity 25:0:0 --transition-end 45:45
+```
 
 - **Mast angle.** TMPE uses 90° for vertical nacelles and 0° for forward.
   The report's `beta_m` runs in the opposite direction, so
@@ -360,9 +375,15 @@ speed is zero, `mu` is zero when the effective tip speed is available, and
 rotates the supplied local `A1` and `B1` cyclic angles using `xi`.
 [NASA CR-166536, pp. A-16–A-21](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=166)
 
-Tip Mach uses CG airspeed `V_T` and shaft tip speed `Omega * R`, per
-p. A-21. The temperature-based sound speed uses `sqrt(1.4 * 287.05 * T_K)`
-in m/s for calorically perfect dry air, with `T_K = T_C + 273.15`.
+The rotational-only hover reference is `Omega * R / sound_speed`. Convert RPM
+to `Omega` in rad/s with `2*pi/60` and rotor diameter from feet to radius in
+metres with `0.3048/2`. The combined tip-Mach estimate uses CG airspeed
+`V_T` and the report's mast angle `beta_m = 90° − nacelle angle`. At 0° mast
+the two speeds add. At 90° mast they combine in quadrature. The temperature-based
+sound speed uses `sqrt(1.4 * 287.05 * T_K)` in m/s for calorically perfect dry air,
+with `T_K = T_C + 273.15`. The wide CSV records each rotor's rotational-only value in
+`rotor_rotational_tip_mach` and the combined estimate used by the blade equations in
+`rotor_tip_mach`.
 [NASA CR-166536, p. A-21](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf) ·
 [NASA Glenn, Speed of Sound](https://www.grc.nasa.gov/www/BGH/sound.html)
 
@@ -421,7 +442,7 @@ missing dependencies, with force results and status in the rotor CSV.
 
 ### Alternate coefficient inputs
 
-Select `--illustrative-transition` for the software-test constants CL = 0.50
+Select `--transition-aero constants` for the software-test constants CL = 0.50
 and CD = 0.08, with lift applied upward and drag backward. Select
 `--transition-polar path/to/wing.csv` for a fixed wing polar with the header
 `alpha_deg,cl,cd`. A CSV needs at least two finite rows with strictly
