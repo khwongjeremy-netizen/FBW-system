@@ -13,11 +13,12 @@ OPERATING_INPUTS = {
     'lift_slope_per_rad', 'cs0', 'cs1', 'cs2', 'cc1', 'cc2', 'profile_drag_factor',
     'induced_inflow', 'inflow_distribution', 'coning_rad', 'longitudinal_flap_rad',
     'lateral_flap_rad', 'lateral_cyclic_mast_rad', 'longitudinal_cyclic_mast_rad',
-    'root_collective_rad', 'h_inflow_c1_per_rotor', 'tip_loss_factor', 'ground_effect_factor',
+    'root_collective_rad', 'h_inflow_c1_per_rotor', 'ground_effect_factor',
     'washout', 'side_by_side_factor', 'tandem_factor',
 }
 FIXED_BLADE_INPUTS = {f'twist_terms_n{power}' for power in range(4)} | {'tip_loss_factor'}
-OPERATING_INPUTS -= FIXED_BLADE_INPUTS
+C1_CONDITION_INPUTS = ('induced_inflow', 'lateral_cyclic_mast_rad', 'longitudinal_cyclic_mast_rad')
+PITCH_TERMS = ('cs0', 'cs1', 'cs2', 'cc1', 'cc2')
 
 
 def checked_object(value, label, *, required=(), optional=()):
@@ -86,6 +87,12 @@ def load_hy_reference(path):
         for key, value in operating.items():
             checked_number(value, f'{label}.operating.{key}', positive=key == 'lift_slope_per_rad',
                            minimum=0 if key == 'profile_drag_factor' else None)
+        if 'h_inflow_c1_per_rotor' in operating:
+            for key in C1_CONDITION_INPUTS:
+                if key not in operating:
+                    raise ValueError(f'Missing {label}.operating.{key} for the C₁R/L reference condition')
+            if 'root_collective_rad' not in operating and not all(key in operating for key in PITCH_TERMS):
+                raise ValueError(f'{label}.operating requires root_collective_rad or all of CS0, CS1, CS2, CC1 and CC2 for C₁R/L')
         blade = checked_object(values.get('blade_configuration', {}), f'{label}.blade_configuration',
                                optional=FIXED_BLADE_INPUTS)
         for key, value in blade.items():

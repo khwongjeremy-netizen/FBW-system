@@ -2,6 +2,7 @@ import csv
 """Kinematic sign/frame checks; no aircraft coefficient assumptions."""
 import contextlib
 import io
+import json
 from unittest.mock import patch
 import importlib.util
 import math
@@ -1425,6 +1426,51 @@ class NASAFlowTransitionTests(unittest.TestCase):
                         self.assertEqual(float(row[f'a31_reference_{axis}_lbf']), lbf)
                         self.assertAlmostEqual(float(row[f'a31_reference_{axis}_n']), newtons, delta=.05)
 
+    def test_cli_hy_reference_applies_only_at_matching_condition(self):
+        # Arbitrary software-test values exercise provenance and condition matching.
+        operating = dict(cs0=0, cs1=0, cs2=.4, cc1=0, cc2=0, profile_drag_factor=.05,
+                         h_inflow_c1_per_rotor=.2, induced_inflow=.1, inflow_distribution=1.5,
+                         coning_rad=.02, longitudinal_flap_rad=.01, lateral_flap_rad=.02,
+                         lateral_cyclic_mast_rad=.02, longitudinal_cyclic_mast_rad=.01)
+        point = dict(rpm=589, thrust_n=20_000, operating=operating)
+        config = dict(source='Synthetic H/Y test fixture',
+                      condition=dict(body_velocity_mps=[20, 0, -1], body_rates_rad_s=[0, 0, 0],
+                                     mast_angles_deg=[45, 45], air_density_kg_m3=1.225, temperature_c=15,
+                                     height_agl_m=20), rotors=dict(left=point, right=point))
+        with tempfile.TemporaryDirectory() as folder:
+            audit_path = Path(folder) / 'audit.csv'
+            reference_path = Path(folder) / 'reference.json'
+            reference_path.write_text(json.dumps(config), encoding='utf-8')
+            flags = ['--rotor-model', 'unsupported', '--duration', '1', '--transition-duration', '.1',
+                     '--transition-kinematic', '25:0:1', '--transition-start-height-m', '20',
+                     '--transition-end', '45:45', '--transition-pitch-deg', '0',
+                     '--transition-audit', str(audit_path), '--phase2-hy-inputs', str(reference_path)]
+            with patch('builtins.input', side_effect=[''] * 5), contextlib.redirect_stdout(io.StringIO()) as output:
+                tmpe.main(flags)
+            with audit_path.open(newline='') as stream:
+                matching, changed = csv.DictReader(stream)
+            del operating['induced_inflow']
+            reference_path.write_text(json.dumps(config), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, r'Missing rotors.left.operating.induced_inflow.*C₁R/L'):
+                tmpe.XV15_HY_INPUTS['load_hy_reference'](reference_path)
+        self.assertEqual(matching['phase2_hy_reference_status'], 'MATCHED / ASSUMED INPUTS APPLIED')
+        self.assertEqual(matching['left_rotor_rpm'], '589')
+        self.assertEqual(matching['left_in_plane_h_lambda_coefficient'], '0.2')
+        self.assertIn('ASSUMED', matching['left_in_plane_h_lambda_coefficient_status'])
+        self.assertIn('Synthetic H/Y test fixture', matching['left_in_plane_h_lambda_coefficient_source'])
+        for side in ('left', 'right'):
+            for axis in ('h', 'y'):
+                self.assertTrue(matching[f'{side}_rotor_{axis}_n'])
+                self.assertIn('ASSUMED', matching[f'{side}_rotor_{axis}_status'])
+        self.assertIn('ASSUMED', matching['wing_alpha_status'])
+        self.assertEqual(changed['phase2_hy_reference_status'], 'MISMATCH')
+        self.assertIn('height_agl_m', changed['phase2_hy_reference_reason'])
+        self.assertEqual(float(changed['left_rotor_rpm']), 565)
+        self.assertEqual(changed['left_rotor_h_n'], '')
+        self.assertEqual(changed['left_in_plane_h_lambda_coefficient'], '')
+        self.assertIn('Left C₁R/L — 0.2 | ASSUMED / REFERENCE CONDITION', output.getvalue())
+        self.assertIn('MISMATCH at Phase 2 t = 0.1 s', output.getvalue())
+
     def test_a31_condition_match_checks_both_rotors_and_available_settings(self):
         reference = tmpe.XV15_TRIM_BENCHMARK['a31_hy_reference']
         at_reference = dict(spatial_airspeed_mps=80 * 1852 / 3600, mass_kg=13000 * .45359237,
@@ -2592,13 +2638,24 @@ class TimedTransitionTests(unittest.TestCase):
                     first = next(csv.DictReader(stream))
                 self.assertEqual(prompts.call_count, 5)
                 self.assertEqual(first['phase2_mode_source'], flag)
+                self.assertEqual(first['phase2_requested_mode'], 'ILLUSTRATIVE PLANAR FORCE DEMONSTRATION')
+                if flag == '--illustrative-rotor-flow':
+                    for side in ('left', 'right'):
+                        for axis in ('h', 'y'):
+                            self.assertEqual(float(first[f'{side}_rotor_{axis}_n']), 0)
+                            self.assertEqual(first[f'{side}_rotor_{axis}_status'], 'ASSUMED')
 
     def test_cli_nasa_demo_records_each_coefficient_source_per_evaluation(self):
         common = ['--transition-force-demo', '--rotor-model', 'prototype-fixed-ct', '--prototype-ct', '.012',
                   '--duration', '1', '--conversion-duration', '2', '--transition-duration', '.2',
                   '--transition-start-height-m', '20', '--transition-start-velocity', '25:0:0',
                   '--transition-end', '45:45', '--transition-pitch-deg', '5']
-        for flags, expected in (([], 'unavailable'), (['--transition-aero', 'nasa', '--illustrative-rotor-flow'], 'interpolated')):
+        cases = (
+            ([], 'nasa', 'unavailable'),
+            (['--transition-aero', 'nasa', '--illustrative-rotor-flow'], 'nasa', 'interpolated'),
+            (['--transition-aero', 'constants'], 'constants', 'illustrative constant'),
+        )
+        for flags, model, expected in cases:
             with self.subTest(flags=flags), tempfile.TemporaryDirectory() as directory:
                 audit = Path(directory) / 'audit.csv'
                 output = io.StringIO()
@@ -2607,7 +2664,7 @@ class TimedTransitionTests(unittest.TestCase):
                 with (audit.parent / 'audit_reports' / 'stage2_aero.csv').open(newline='') as stream:
                     rows = list(csv.DictReader(stream))
             report = output.getvalue().split('WING/AERO STATUS', 1)[1]
-            self.assertEqual({row['aero_selected_model'] for row in rows}, {'nasa'})
+            self.assertEqual({row['aero_selected_model'] for row in rows}, {model})
             self.assertEqual({row['cl_lookup_kind'] for row in rows}, {expected})
             self.assertEqual({row['cd_lookup_kind'] for row in rows}, {expected})
             self.assertEqual(report.count('Phase 2 t = '), len(rows))
@@ -2615,17 +2672,40 @@ class TimedTransitionTests(unittest.TestCase):
                 self.assertEqual(len(rows), 1)
                 self.assertEqual((rows[0]['cl'], rows[0]['cd']), ('', ''))
                 self.assertTrue(rows[0]['cl_lookup_reason'])
-            else:
+            elif expected == 'interpolated':
                 self.assertGreater(len(rows), 1)
                 self.assertIn('Table 4-II', rows[0]['cl_lookup_source'])
                 self.assertIn('Table 4-IV', rows[0]['cd_lookup_source'])
                 self.assertIn('NASA table interpolation', report)
-                self.assertEqual(first['phase2_requested_mode'], 'ILLUSTRATIVE PLANAR FORCE DEMONSTRATION')
-                if flag == '--illustrative-rotor-flow':
-                    for side in ('left', 'right'):
-                        for axis in ('h', 'y'):
-                            self.assertEqual(float(first[f'{side}_rotor_{axis}_n']), 0)
-                            self.assertEqual(first[f'{side}_rotor_{axis}_status'], 'ASSUMED')
+            else:
+                self.assertEqual({(float(row['cl']), float(row['cd'])) for row in rows}, {(.5, .08)})
+                self.assertIn('illustrative software-test constants', report)
+
+    def test_cli_missing_nasa_drag_file_keeps_lift_lookup_and_explains_drag_gap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / 'data(v.2)'
+            missing = 'xv15_wing_pylon_cd_lookup.csv'
+            shutil.copytree(tmpe.DATA_DIR, data, ignore=shutil.ignore_patterns(missing))
+            audit = root / 'audit.csv'
+            flags = ['--transition-force-demo', '--illustrative-rotor-flow', '--rotor-model', 'prototype-fixed-ct',
+                     '--prototype-ct', '.012', '--duration', '1', '--conversion-duration', '2',
+                     '--transition-duration', '.2', '--transition-start-height-m', '20',
+                     '--transition-start-velocity', '25:0:0', '--transition-end', '45:45',
+                     '--transition-pitch-deg', '5', '--transition-audit', str(audit)]
+            output = io.StringIO()
+            with (patch.object(tmpe, 'DATA_DIR', data), patch('builtins.input', side_effect=[''] * 5),
+                  contextlib.redirect_stdout(output)):
+                tmpe.main(flags)
+            with audit.open(newline='') as stream:
+                row, = csv.DictReader(stream)
+        self.assertEqual(row['aero_selected_model'], 'nasa')
+        self.assertEqual(row['cl_lookup_kind'], 'interpolated')
+        self.assertGreater(float(row['cl']), 1)
+        self.assertEqual(row['cd'], '')
+        self.assertEqual(row['cd_lookup_kind'], 'unavailable')
+        self.assertIn(f'Missing lookup file {data / missing}', row['cd_lookup_reason'])
+        self.assertIn(f'Missing lookup file {data / missing}', output.getvalue())
 
     def test_force_demo_stops_at_independent_start_when_thrust_is_unavailable(self):
         aircraft, environment = tmpe.Aircraft(), tmpe.Environment()

@@ -455,6 +455,45 @@ USER-SUPPLIED / UNVALIDATED and records any `--polar-source` attribution.
 These two alternate inputs are mutually exclusive. The flap setting flag
 applies to the NASA model.
 
+### Hand-calculated H/Y inputs
+
+Use `--phase2-hy-inputs FILE` with a JSON file for one reference condition.
+Supply your own calculation or worksheet as `source`. Start by running with
+the intended pitch, wind, velocity and nacelle angles, then read `body_u_mps`,
+`body_v_mps`, `body_w_mps` and the per-rotor inputs from the wide audit. JSON
+numeric fields take values in the units shown below.
+
+| JSON path | Value |
+| --- | --- |
+| `source` | Calculation, report, or worksheet identifier as a string. |
+| `condition.body_velocity_mps` | `[U, V, W]` in body axes, m/s. Forward, right and down are positive. Use air-relative velocity. |
+| `condition.body_rates_rad_s` | `[p, q, r]` in rad/s. |
+| `condition.mast_angles_deg` | `[left, right]` in degrees. Use `90° − nacelle angle`. |
+| `condition.air_density_kg_m3`, `condition.temperature_c` | Density in kg/m³ and air temperature in °C. |
+| `condition` optional checks | `height_agl_m`, `altitude_msl_m`, `mass_kg`, `flap_deg`, `flaperon_deg`. Include the conditions that distinguish your reference point. |
+| `rotors.left` and `rotors.right` | Include either or both. Each record requires `rpm` and `thrust_n` for that rotor at the reference point. |
+| `rotors.<side>.operating.h_inflow_c1_per_rotor` | Your signed dimensionless C₁R/L value in the CR-166536 p. A-30 H-bar convention. Include `induced_inflow` (λᵢ), `lateral_cyclic_mast_rad` (A₁) and `longitudinal_cyclic_mast_rad` (B₁). Describe blade pitch with `root_collective_rad` or supply all five dimensionless terms `cs0`, `cs1`, `cs2`, `cc1`, `cc2`. |
+| Other `operating` inputs | `lift_slope_per_rad` in 1/rad. `coning_rad`, `longitudinal_flap_rad`, `lateral_flap_rad` in radians. `profile_drag_factor`, `inflow_distribution`, `ground_effect_factor`, `washout`, `side_by_side_factor` and `tandem_factor` are dimensionless. |
+| `rotors.<side>.blade_configuration` | Optional fixed `tip_loss_factor` and `twist_terms_n0` through `twist_terms_n3`. Each twist entry is the dimensionless four-element array `[TW1n, TW2n, TW3n, TW4n]`. |
+
+TMPE checks every declared condition at each step using a numeric tolerance
+of `1e-6` absolute or relative. It also checks existing sourced rotor inputs
+against the reference. At a match, the file can supply RPM and thrust when the
+engine has only the held design RPM or an illustrative or missing thrust input.
+The terminal and audit show the match and `ASSUMED` provenance. The H/Y equations
+still require the rest of their operating inputs. During strict or prescribed
+flight, computed loads are diagnostic. The planar force demonstration can use
+the assumed loads when its own force balance is available.
+
+The fixed deck loads from `xv15_gtrs_blade_inputs()` when the XML rotor geometry
+matches the documented blade configuration. It supplies lift and drag model
+constants, blade inertia, the coning spring, and tip-loss factor. Independently,
+`transition_rotor_inputs()` normally holds the XML design-hover speed at 565 rpm
+and computes airflow from the scenario. The hand-derived hover-equilibrium
+`C_T = 0.0102` in `rotor.xml` belongs to the Phase 1 fixed-CT prototype. The
+A-31 trim loads in `xv15_trim_benchmark.py` are comparison values. An operating
+C₁R/L value requires the reference file or a sourced Python rotor provider.
+
 ## Data availability
 
 | Input or result | Basis or blocker |
