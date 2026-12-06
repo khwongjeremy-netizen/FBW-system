@@ -1335,6 +1335,8 @@ class NASAFlowTransitionTests(unittest.TestCase):
                     self.assertIsNone(row[f'{side}_rotor_y_n'])
                     self.assertIn('b-bar1', row[f'{side}_rotor_h_bar_n_reason'])
                     self.assertIn('b-bar1', row[f'{side}_rotor_y_bar_n_reason'])
+                    self.assertEqual(row[f'{side}_nasa_rotor_h_first_blockers'], 'b-bar1')
+                    self.assertEqual(row[f'{side}_nasa_rotor_y_first_blockers'], 'b-bar1')
                 else:
                     scale = row[f'{side}_in_plane_q6_n']
                     inflow = induced + row[f'{side}_in_plane_lambda_zero']
@@ -1344,6 +1346,8 @@ class NASAFlowTransitionTests(unittest.TestCase):
                     if coefficient is None:
                         self.assertIsNone(row[f'{side}_rotor_h_n'])
                         self.assertIn('C₁R/L', row[f'{side}_rotor_h_bar_n_reason'])
+                        self.assertEqual(row[f'{side}_nasa_rotor_h_first_blockers'], tmpe.H_BAR_BLOCKER)
+                        self.assertEqual(row[f'{side}_nasa_rotor_y_first_blockers'], '')
                     else:
                         drag = .05 * math.hypot(1, 4 * inflow / 3)
                         expected_h = scale * (.4 * .1 - coefficient * inflow * 1.5 * .1
@@ -1389,11 +1393,17 @@ class NASAFlowTransitionTests(unittest.TestCase):
                     self.assertEqual(row[f'{side}_rotor_y_n'], '')
                 if mode == 'equation':
                     self.assertNotIn(label, output.getvalue())
-                    self.assertIn('H/Y equation mode', output.getvalue())
+                    self.assertIn('H/Y equation mode — NASA CR-166536 method selected', output.getvalue())
+                    self.assertIn('NASA H/Y forces — UNAVAILABLE (0 of 4 calculated)', output.getvalue())
+                    self.assertIn('• First H/Y blocker — induced inflow ratio λᵢ', output.getvalue())
+                    self.assertIn('    • blade-pitch constant CS0\n    • blade-pitch constant CS1\n', output.getvalue())
+                    self.assertIn('    • T\n    • G\n    • WASHOUT\n', output.getvalue())
                     self.assertFalse(row.get('a31_reference_h_n'))
                     self.assertIn('C₁R/L', row['left_nasa_in_plane_missing_inputs'])
                 else:
                     self.assertIn(label, output.getvalue())
+                    self.assertIn('H/Y mode — NASA A-31 reference display selected', output.getvalue())
+                    self.assertIn('NASA H/Y forces — NOT EVALUATED', output.getvalue())
                     self.assertEqual(row['a31_reference_label'], label)
                     self.assertIn('condition mismatch', row['a31_reference_match_status'].lower())
                     self.assertIn('rpm', row['a31_reference_match_reason'].lower())
@@ -1826,6 +1836,32 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertIn('required table mast 90 deg', reason)
         self.assertIn('Blank or conflicting AoA row(s) at -100 deg', reason)
 
+    def test_nasa_coefficient_traces_distinguish_exact_interpolated_and_missing(self):
+        trace = {}
+        selected, reason = self.polar.evaluate(0, 0, .1, trace=trace)
+        self.assertEqual(selected[0], [.3, .215])
+        self.assertEqual(reason, '')
+        self.assertEqual(trace['cl_lookup_kind'], 'exact')
+        self.assertEqual(trace['cd_lookup_kind'], 'exact')
+        self.assertEqual(trace['cl_lookup_source'], 'Table 4-I p. B-34')
+        self.assertEqual(trace['cd_lookup_source'], 'Table 4-III p. B-40')
+        self.assertNotEqual(trace['cl_lookup_mach_band'], trace['cd_lookup_mach_band'])
+
+        selected, reason = self.polar.evaluate(1, 45, .1, trace=trace)
+        self.assertAlmostEqual(selected[0][0], .41375)
+        self.assertAlmostEqual(selected[0][1], .12325)
+        self.assertEqual(reason, '')
+        for name in ('cl', 'cd'):
+            self.assertEqual(trace[f'{name}_lookup_kind'], 'interpolated')
+            self.assertEqual(trace[f'{name}_lookup_interpolation'], 'AoA and mast angle')
+
+        selected, reason = self.polar.evaluate(0, 0, .3, allow_partial=True, trace=trace)
+        self.assertEqual(selected[0], [.3, None])
+        self.assertEqual(trace['cl_lookup_kind'], 'exact')
+        self.assertEqual(trace['cd_lookup_kind'], 'unavailable')
+        self.assertIn('no matching band', trace['cd_lookup_mach_band'])
+        self.assertEqual(trace['cd_lookup_reason'], reason)
+
     def test_prescribed_phase2_keeps_wing_lift_when_drag_lookup_is_unavailable(self):
         self.environment.windspeed = 0
         polar = tmpe.XV15WingPylonPolar.load((20, 12.5))
@@ -1839,7 +1875,16 @@ class NASAFlowTransitionTests(unittest.TestCase):
         first = result['rows'][0]
         self.assertAlmostEqual(first['cl'], .0675)
         self.assertIsNone(first['cd'])
+        self.assertEqual(first['cl_lookup_kind'], 'interpolated')
+        self.assertEqual(first['cd_lookup_kind'], 'unavailable')
         self.assertIn('CD unavailable', first['aero_reason'])
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            tmpe.report_coefficient_lookup(result, polar)
+        text = output.getvalue()
+        self.assertIn('CL — 0.0675 — NASA table interpolation (AoA and mast angle)', text)
+        self.assertIn('CD — unavailable', text)
+        self.assertIn('Table 4-II p. B-36', text)
+        self.assertIn('Blank or conflicting AoA row(s)', text)
         self.assertGreater(first['wing_freestream_base_lift_n'], 0)
         self.assertIsNotNone(first['wing_freestream_lift_body_force_z_n'])
         self.assertIsNone(first['wing_freestream_drag_body_force_z_n'])
@@ -1986,6 +2031,28 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertAlmostEqual(row['left_in_plane_lambda_zero'], 10 / (565 * math.tau / 60 * 3.81))
         self.assertEqual(row['rotor_cg_airspeed_mps'], 30)
         self.assertIsNotNone(row['left_rotor_tip_mach'])
+
+    def test_tip_mach_report_distinguishes_shaft_from_advancing_value(self):
+        point = tmpe.XV15RotorOperatingPoint(rpm=565)
+        inputs = tmpe.XV15RotorInputs(
+            'Tip Mach test fixture', body_rates_rad_s=(0, 0, 0), left=point, right=point,
+        )
+        # CG airspeed and mast angle from the archived 10 s Phase 2 evaluation.
+        _, row, _ = tmpe.calculate_xv15_rotor_flow(
+            inputs, self.aircraft, 90, None, None, None, 1.225, temperature_c=15,
+            cg_airspeed_mps=177.44110603826564,
+        )
+        self.assertAlmostEqual(row['left_rotor_tip_mach'], .8430483394, places=9)
+        row.update(phase2_time_s=10, temperature_c=15)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            tmpe.report_tip_mach(row, evaluated=True)
+        report = output.getvalue()
+        self.assertIn('M_tip = ΩR/a', report)
+        self.assertIn('177.4411 m/s', report)
+        self.assertIn('340.2923 m/s', report)
+        self.assertRegex(report, r'Shaft tip Mach +0\.662445 +0\.662445')
+        self.assertRegex(report, r'Advancing tip Mach +0\.843048 +0\.843048')
 
     def test_wind_azimuth_uses_mirrored_hub_flow_and_preserves_undefined_direction(self):
         point = tmpe.XV15RotorOperatingPoint(rpm=565)
@@ -2333,7 +2400,7 @@ class TimedTransitionTests(unittest.TestCase):
         self.assertIn('forward; vertical', rows[-1]['force_advanced_axes'])
         self.assertIn('Axial T is held per rotor from Phase 1', rows[-1]['phase2_assumptions'])
         self.assertNotIn('Phase 2 assumptions', report)
-        self.assertIn('User-provided source metadata: Pilot notes', report)
+        self.assertIn('Source metadata — Pilot notes', report)
         missing = report.split('PHYSICS DATA STILL MISSING\n', 1)[1].split('PHASE 2 CHECKPOINTS', 1)[0]
         items = []
         for line in missing.splitlines():
@@ -2396,6 +2463,8 @@ class TimedTransitionTests(unittest.TestCase):
         summary, _ = output.getvalue().split('PHASE 1 — HELICOPTER TAKEOFF', 1)
         self.assertIn('SKIP', summary)
         self.assertIn('Force-based advancement is blocked', output.getvalue())
+        self.assertIn('CG airspeed uses the ground-velocity and wind vectors directly.', output.getvalue())
+        self.assertRegex(output.getvalue(), r'Advancing tip Mach +0\.662764 +0\.662764')
 
     def test_cli_fixed_test_pitch_records_selection_and_rejects_invalid_inputs(self):
         output = io.StringIO()

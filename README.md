@@ -17,7 +17,8 @@ python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --duratio
 python3 -m unittest discover -s tests -v
 ```
 
-- Python 3 standard library only; no dependencies to install.
+- The terminal run and CSV reports use the Python 3 standard library.
+- Optional plots require Matplotlib (`python3 -m pip install matplotlib`). Add `--plot coefficients` for the NASA wing-pylon curves and runtime lookup markers, `--plot history` for height, ground speeds, nacelle angles, wing lift and drag, and net vertical force, or `--plot` for both. TMPE saves the PNGs in `output/` by default. Use `--plot-dir PATH` to choose another directory. Unavailable run values appear as gaps.
 - The five environmental prompts have defaults. Set the Phase 1 takeoff time at the prompt or with `--duration`. The nacelles then ramp to their targets over 12 seconds by default. Set `--conversion-duration` to change this time. Phase 2 starts at conversion completion and runs for up to 10 seconds by default. Change its duration at the forward-flight prompt or with `--transition-duration`.
 - During the prescribed conversion, TMPE holds the Phase 1 ending position and velocity and calculates only the nacelle angles. Normal output shows conversion completion and angle checkpoints even if Phase 2 is blocked. The Phase 2 audit CSV retains every evaluated flight timestep and records the conversion summary.
 - Diagnostics shows XML loading records and force-model blockers. Verbose adds equations and the secondary freestream AoA trace. Flags can be combined.

@@ -224,7 +224,9 @@ def report_diagnostics(aircraft, flow, aero, takeoff_result=None):
         if row.get('dependencies'):
             print('    Inputs: ' + ', '.join(row['dependencies']))
         if row.get('citation'):
-            print('    Citation: ' + '; '.join(f'{key}={value}' for key, value in row['citation'].items()))
+            print('    Citation')
+            for key, value in row['citation'].items():
+                print(f'      • {key} = {value}')
     results = physics_diagnostics(flow, aero)
     if takeoff_result is not None and takeoff_result.get('rotor_model') in ('prototype-fixed-ct', 'prototype-collective'):
         ready = all(takeoff_result[side]['value'] is not None for side in ('left', 'right'))
@@ -235,7 +237,8 @@ def report_diagnostics(aircraft, flow, aero, takeoff_result=None):
     print('\nBLOCKERS')
     for name, (status, reason) in results.items():
         if status != 'CALCULATED':
-            print(f'  {name}: {reason}')
+            print(f'  {name}')
+            print_report_bullets(report_blocker_items(reason), indent='    ')
     if flow['wing'] is None:
         row = aircraft.diagnostics['wing_incidence_deg']
         print(f"  Wing AoA input: {row['file']} :: {row['path']} — {row['reason']}")
@@ -534,7 +537,8 @@ def report_aoa(state, aircraft, flow):
         print("Wing AoA:", angle_text(None, reason))
     else:
         u, _, w = flow['wing']
-        print(f"Wing chordwise u: {format_quantity(u, 'm/s')}; normal w: {format_quantity(w, 'm/s')}")
+        print(f"Wing chordwise u: {format_quantity(u, 'm/s')}")
+        print(f"Wing normal w: {format_quantity(w, 'm/s')}")
         if format_number(u) == format_number(w) == '0.00':
             chord_speed = math.hypot(u, w)
             print("For readable atan2 inputs, normalize by chord-plane speed (dimensionless):")
@@ -926,7 +930,11 @@ def report_rated_ideal_hover(aircraft, environment):
         for key, unit in (('engine_power_w', 'W'), ('rotor_shaft_power_w', 'W'),
                           ('induced_power_w', 'W'), ('thrust_n', 'N')):
             print(f"    {key}: {format_quantity(row[key], unit)}")
-    print('Equations: Pshaft = eta Pengine; Pi = fraction Pshaft; A = pi (D/2)^2; T = (Pi sqrt(2 rho A))^(2/3).')
+    print('Equations')
+    print('  Shaft power = η × engine power')
+    print('  Pᵢ = induced power fraction × shaft power')
+    print('  A = π(D/2)²')
+    print('  T = (Pᵢ√(2ρA))²⁄³')
 
 
 def vertical_force_balance(mass_kg, left_thrust_n, right_thrust_n,
@@ -1060,7 +1068,8 @@ def simulate_takeoff(aircraft, environment, duration_s=5.0, timestep_s=.1, force
             break
         time += dt
         height, velocity = motion['height_agl_m'], motion['vertical_velocity_mps']
-        history.append(dict(time_s=time, **motion))
+        # Record the force from the step ending at this state for the history plot.
+        history.append(dict(time_s=time, net_vertical_force_n=balance.get('net_vertical_force_n'), **motion))
         if time >= duration_s:
             break
     return dict(left=left, right=right, balance=balance, motion=motion,
@@ -1944,8 +1953,9 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
             record(key, value, f'NASA CR-166536 {page}', units=units, reason=reason,
                    status=force_status if key in ('in_plane_total_inflow', 'in_plane_induced_velocity_mps')
                    else 'CALCULATED')
+    wind_azimuth_input = 'wind azimuth xi from a nonzero mast-plane hub velocity'
     missing.extend(label for value, label in (
-        (xi, 'wind azimuth xi from a nonzero mast-plane hub velocity'),
+        (xi, wind_azimuth_input),
         (mu, 'mast-plane advance ratio mu'),
         (lambda_zero, 'axial hub inflow ratio lambda_0 from W_HM and Omega prime R'),
         (inflow, 'total inflow lambda = lambda_0 + lambda_i'),
@@ -1987,6 +1997,23 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
         (distribution, 'inflow distribution K'), (drag, 'Cdf'),
     )
     missing_wind_mast = [label for value, label in wind_mast_dependencies if value is None]
+    first_wind_mast_blockers = ()
+    if missing_wind_mast:
+        first_term = missing_wind_mast[0]
+        cyclic_inputs = ((values['lateral_cyclic_mast_rad'], 'mast-axis lateral cyclic A1'),
+                         (values['longitudinal_cyclic_mast_rad'], 'mast-axis longitudinal cyclic B1'))
+        prerequisites = {
+            'Q6': ((density, 'positive air density rho'), (radius, 'positive rotor radius R'),
+                   (tip_speed, 'positive effective tip speed Omega prime R'),
+                   (solidity, 'geometric solidity sigma from blade count, chord and radius'),
+                   (lift_slope, 'effective blade lift slope a')),
+            'λ': ((lambda_zero, 'axial hub inflow ratio lambda_0 from W_HM and Omega prime R'),
+                  (induced, 'induced inflow ratio lambda_i')),
+            'A-bar1': cyclic_inputs,
+            'B-bar1': cyclic_inputs,
+        }
+        first_wind_mast_blockers = (tuple(label for value, label in prerequisites.get(first_term, ()) if value is None)
+                                    or (first_term,))
     if not missing_wind_mast and not disabled_reason:
         induced_skew = distribution * induced
         cyclic_inflow = (cc1 * inflow + cs0 * inflow * inflow) / 2
@@ -2024,18 +2051,23 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
 
     def rotate(h_weight, y_weight):
         if disabled_reason:
-            return None, disabled_reason
+            return None, disabled_reason, (disabled_reason,)
         if xi is None:
-            return None, 'Requires a defined wind azimuth ξ'
+            return None, 'Requires a defined wind azimuth ξ', (wind_azimuth_input,)
         terms = ((h_bar, h_weight, 'H-bar'), (y_bar, y_weight, 'Y-bar'))
         required = [label for value, weight, label in terms if weight != 0 and value is None]
         if required:
-            return None, 'Requires ' + ' and '.join(required)
+            # Both wind-mast equations have the same input gate. H-bar has one extra coefficient.
+            blockers = first_wind_mast_blockers or tuple(
+                H_BAR_BLOCKER if label == 'H-bar' and h_coefficient is None else f'Finite wind-mast {label}'
+                for label in required)
+            return None, 'Requires ' + ' and '.join(required), blockers
         value = rotor_input_number(sum(value * weight for value, weight, _ in terms if weight != 0))
-        return value, 'Requires a finite rotated force' if value is None else ''
+        reason = 'Requires a finite rotated force' if value is None else ''
+        return value, reason, (reason,) if reason else ()
 
-    h, h_reason = rotate(cos_xi, sin_xi)
-    y, y_reason = rotate(-sin_xi if sin_xi is not None else None, cos_xi)
+    h, h_reason, h_blockers = rotate(cos_xi, sin_xi)
+    y, y_reason, y_blockers = rotate(-sin_xi if sin_xi is not None else None, cos_xi)
     missing_wind_mast_reason = 'Missing or invalid: ' + ', '.join(missing_wind_mast) if missing_wind_mast else ''
     h_bar_reason = ' '.join(filter(None, (H_BAR_BLOCKER if h_coefficient is None else '', missing_wind_mast_reason)))
     record('rotor_h_bar_n', h_bar, h_equation, units='N', status=force_status,
@@ -2044,6 +2076,8 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
            reason=disabled_reason or missing_wind_mast_reason or 'Requires finite Y-bar')
     record('nasa_rotor_h_n', h, MAST_FORCE_ROTATION_SOURCE, units='N', status=force_status, reason=h_reason)
     record('nasa_rotor_y_n', y, MAST_FORCE_ROTATION_SOURCE, units='N', status=force_status, reason=y_reason)
+    audit['nasa_rotor_h_first_blockers'] = ' | '.join(h_blockers)
+    audit['nasa_rotor_y_first_blockers'] = ' | '.join(y_blockers)
     audit['nasa_in_plane_missing_inputs'] = (disabled_reason if disabled_reason == A31_HY_DISPLAY_REASON
                                              else '; '.join(filter(None, (disabled_reason, *missing))))
     return h, y, audit
@@ -2800,25 +2834,27 @@ class XV15WingPylonPolar:
     # GTRS area documented in NASA TM-4448, Appendix A, citing CR-166536.
     reference_area_m2 = 181.0 * 0.09290304
 
+    @staticmethod
+    def read_tables(coefficient, flap_pair=None):
+        path = DATA_DIR / f'xv15_wing_pylon_{coefficient}_lookup.csv'
+        blocks = {}
+        with path.open(encoding='utf-8', newline='') as stream:
+            for row in csv.DictReader(stream):
+                row_flaps = (float(row['flap_deg']), float(row['flaperon_deg']))
+                if flap_pair is not None and row_flaps != flap_pair:
+                    continue
+                mach_range = (float(row['mach_min']), float(row['mach_max']))
+                key = (row['source_table'], row['printed_page'], float(row['beta_m_deg']),
+                       row_flaps, mach_range)
+                value = row[f'{coefficient}_wp']
+                blocks.setdefault(key, {})[float(row['alpha_w_deg'])] = float(value) if value else None
+        return tuple((*key, values) for key, values in blocks.items())
+
     @classmethod
     def load(cls, flap_pair):
-        def read_tables(coefficient):
-            path = DATA_DIR / f'xv15_wing_pylon_{coefficient}_lookup.csv'
-            blocks = {}
-            with path.open(encoding='utf-8', newline='') as stream:
-                for row in csv.DictReader(stream):
-                    row_flaps = (float(row['flap_deg']), float(row['flaperon_deg']))
-                    if row_flaps != flap_pair:
-                        continue
-                    mach_range = (float(row['mach_min']), float(row['mach_max']))
-                    key = (row['source_table'], row['printed_page'], float(row['beta_m_deg']),
-                           row_flaps, mach_range)
-                    value = row[f'{coefficient}_wp']
-                    blocks.setdefault(key, {})[float(row['alpha_w_deg'])] = float(value) if value else None
-            return tuple((*key, values) for key, values in blocks.items())
-
         data = runpy.run_path(str(DATA_DIR / 'xv15_wing_pylon_data.py'))
-        return cls(flap_pair, read_tables('cl'), read_tables('cd'), data.get('ROTOR_WING_INDUCTION'))
+        return cls(flap_pair, cls.read_tables('cl', flap_pair), cls.read_tables('cd', flap_pair),
+                   data.get('ROTOR_WING_INDUCTION'))
 
     def rotor_flow_correction(self, beta_deg, rotor_flow):
         """Return the p. 25 wing AoA correction in radians, with its input audit."""
@@ -2873,15 +2909,17 @@ class XV15WingPylonPolar:
         return correction_rad, inputs, missing
 
     @staticmethod
-    def coefficient_grid(tables, beta, mach):
+    def coefficient_tables(tables, beta, mach):
+        return tuple(block for block in tables if block[2] == beta and block[4][0] <= mach <= block[4][1])
+
+    @classmethod
+    def coefficient_grid(cls, tables, beta, mach):
         samples = {}
-        for table, page, mast, _, mach_range, values in tables:
-            if mast != beta or not mach_range[0] <= mach <= mach_range[1]:
-                continue
+        for table, page, _, _, mach_range, values in cls.coefficient_tables(tables, beta, mach):
             for angle, value in values.items():
                 entries = samples.setdefault(angle, {})
                 if value is not None:
-                    entries.setdefault(value, set()).add(f'Table {table} p. {page}')
+                    entries.setdefault(value, set()).add((table, page, mach_range))
         return samples
 
     @classmethod
@@ -2906,7 +2944,8 @@ class XV15WingPylonPolar:
         fraction = (alpha - lower) / (upper - lower)
         return first + fraction * (last - first), first_sources | last_sources, True
 
-    def evaluate(self, alpha, beta, mach, *, allow_partial=False):
+    def evaluate(self, alpha, beta, mach, *, allow_partial=False, trace=None):
+        """Evaluate the report tables, optionally recording each coefficient's provenance."""
         if not 0 <= beta <= 90:
             return None, 'Report mast angle outside [0, 90] deg'
         # CR-166536 p. 25 calls for mast-angle interpolation. Evaluate AoA
@@ -2920,7 +2959,7 @@ class XV15WingPylonPolar:
                    for name, samples in coefficient_samples.items()}
         gaps_by_coefficient = {name: mast for name, mast in missing.items() if mast is not None}
         status = 'NASA REPORT DATA'
-        reasons = []
+        reasons = {}
         for name, missing_mast in gaps_by_coefficient.items():
             tables = self.lift_tables if name == 'CL' else self.drag_tables
             grid = self.coefficient_grid(tables, missing_mast, mach)
@@ -2940,15 +2979,44 @@ class XV15WingPylonPolar:
                     coverage += '. Request is outside the AoA grid'
             else:
                 coverage = 'no uniquely defined AoA rows at this flap setting and Mach'
-            reasons.append(f'NASA report {name} unavailable at AoA {alpha:.6g} deg, '
-                           f'Mach {mach:.6g}: required table mast {missing_mast:g} deg '
-                           f'(requested mast {beta:.6g} deg). {coverage}')
-        if reasons and (not allow_partial or len(reasons) == len(coefficient_samples)):
-            return None, '; '.join(reasons) if allow_partial else reasons[0]
+            reasons[name] = (f'NASA report {name} unavailable at AoA {alpha:.6g} deg, '
+                             f'Mach {mach:.6g}: required table mast {missing_mast:g} deg '
+                             f'(requested mast {beta:.6g} deg). {coverage}')
+        rejected = reasons and (not allow_partial or len(reasons) == len(coefficient_samples))
+
+        def axes(aoa):
+            return ' and '.join(axis for axis, used in (('AoA', aoa), ('mast angle', len(masts) == 2)) if used)
+
+        def table_pages(mast_sources):
+            return sorted({f'Table {table} p. {page}' for sources in mast_sources
+                           for table, page, _ in sources})
 
         coefficients, sources = [], []
         aoa_interpolated = False
         for name, samples in coefficient_samples.items():
+            if trace is not None:
+                tables = self.lift_tables if name == 'CL' else self.drag_tables
+                mast_sources = [sample[1] if sample is not None else
+                                {(table, page, band) for table, page, _, _, band, _ in
+                                 self.coefficient_tables(tables, mast, mach)}
+                                for mast, sample in zip(masts, samples)]
+                bands = []
+                for mast, matches in zip(masts, mast_sources):
+                    ranges = sorted({band for _, _, band in matches})
+                    labels = [f'{low:g}' if low == high else f'{low:g}–{high:g}' for low, high in ranges]
+                    bands.append(f'{mast:g}° mast: ' + (' / '.join(labels) or 'no matching band'))
+                reason = reasons.get(name, '')
+                if rejected and not reason:
+                    reason = f'The paired NASA lookup requires {next(iter(reasons))}, which is unavailable.'
+                interpolation = '' if reason else axes(any(sample[2] for sample in samples))
+                prefix = f'{name.lower()}_lookup_'
+                trace.update({prefix + key: value for key, value in (
+                    ('kind', 'unavailable' if reason else 'interpolated' if interpolation else 'exact'),
+                    ('source', ', '.join(table_pages(mast_sources))),
+                    ('mach_band', ' | '.join(bands)),
+                    ('interpolation', interpolation),
+                    ('reason', reason),
+                )})
             if name in gaps_by_coefficient:
                 coefficients.append(None)
                 continue
@@ -2956,14 +3024,16 @@ class XV15WingPylonPolar:
             if len(samples) == 2:
                 value += (beta / 90) * (samples[1][0] - value)
             coefficients.append(value)
-            pages = sorted(set().union(*(sample[1] for sample in samples)))
+            pages = table_pages(sample[1] for sample in samples)
             sources.append(f'{name} ' + ', '.join(pages))
             aoa_interpolated |= any(sample[2] for sample in samples)
-        axes = [axis for axis, used in (('AoA', aoa_interpolated), ('mast angle', len(masts) == 2)) if used]
-        if axes:
-            status += ' / INTERPOLATED (' + ' and '.join(axes) + ')'
+        if rejected:
+            return None, '; '.join(reasons.values()) if allow_partial else next(iter(reasons.values()))
+        interpolation = axes(aoa_interpolated)
+        if interpolation:
+            status += ' / INTERPOLATED (' + interpolation + ')'
         table_mast = masts[0] if len(masts) == 1 else None
-        return (coefficients, status, self.source + ' — ' + '; '.join(sources), table_mast), '; '.join(reasons)
+        return (coefficients, status, self.source + ' — ' + '; '.join(sources), table_mast), '; '.join(reasons.values())
 
 
 def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=None, illustrative_rotor_flow=False,
@@ -3003,8 +3073,8 @@ def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=No
                cl=None, cd=None, lift_n=None, drag_n=None, wing_forward_n=None, wing_up_n=None,
                air_density_kg_m3=environment.air_density, wing_area_m2=aircraft.wing_area_m2,
                wing_incidence_deg=aircraft.wing_incidence_deg, aero_reference_area_m2=area,
-               aero_coefficient_source=('PRESCRIBED SOFTWARE TEST — CL=0.50, CD=0.08'
-                                      if polar is None else 'PENDING APPLICABLE POLAR EVALUATION'),
+               cl_lookup_kind='unavailable', cd_lookup_kind='unavailable',
+               aero_coefficient_source='UNAVAILABLE',
                aero_reference_area_source=('XML wing area 169 ft²' if not nasa else
                                            'NASA wing-pylon reference area 181 ft²'),
                aero_source=SIMPLIFIED_TRANSITION_LABEL if polar is None else polar.source,
@@ -3122,7 +3192,9 @@ def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=No
         return row
     if polar is None:
         cl, cd = SIMPLIFIED_TRANSITION_CL, SIMPLIFIED_TRANSITION_CD
-        row.update(cl=cl, cd=cd)
+        row.update(cl=cl, cd=cd, cl_lookup_kind='illustrative constant' if cl is not None else 'unavailable',
+                   cd_lookup_kind='illustrative constant' if cd is not None else 'unavailable',
+                   aero_coefficient_source=f'PRESCRIBED SOFTWARE TEST — CL={cl}, CD={cd}')
         for label, value, valid in (
             ('Air density', row['q_pa'], row['q_pa'] is not None),
             ('Wing reference area', area, area is not None and area > 0),
@@ -3191,11 +3263,12 @@ def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=No
         if row['mach'] is None:
             row['aero_reason'] = 'A finite air temperature above absolute zero is required for Mach'
             return row
-        selected, reason = polar.evaluate(alpha, beta, row['mach'], allow_partial=state.spatial_flow)
+        selected, reason = polar.evaluate(alpha, beta, row['mach'], allow_partial=state.spatial_flow, trace=row)
         if selected is None:
             row['aero_reason'] = reason
             return row
         coefficients, lookup_status, row['aero_source'], table_mast = selected
+        row['aero_coefficient_source'] = row['aero_source']
         if illustrative:
             lookup_status = ILLUSTRATIVE_ROTOR_FLOW + ' / ' + lookup_status.replace(
                 'NASA REPORT DATA', 'REPORT TABLE LOOKUP')
@@ -3234,6 +3307,8 @@ def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=No
         if coefficients is None:
             row['aero_reason'] = f'AoA outside table range [{polar.rows[0][0]}, {polar.rows[-1][0]}] deg'
             return row
+        kind = 'user table exact' if any(alpha == point[0] for point in polar.rows) else 'user table interpolated'
+        row.update(cl_lookup_kind=kind, cd_lookup_kind=kind, aero_coefficient_source=polar.source)
         row['aero_status'] = polar.status
     row['cl'], row['cd'] = coefficients
     if row['q_pa'] is None or area is None or not math.isfinite(area) or area <= 0:
@@ -4167,16 +4242,17 @@ def report_transition_equations(simplified=False, nasa=False, prescribed=False, 
     if body_velocity_mode != 'skip':
         print('Body airflow rotates V_ground - V_wind by the selected attitude.')
     if simplified:
-        print('Constant CL and CD; wing forward = -D; wing up = L.')
+        print('Constant CL and CD give wing forward force −D and upward force L.')
     else:
         if nasa and body_velocity_mode != 'skip':
-            print('Fuselage alpha_F = atan2(W, U); wing freestream q_WFS = 0.5 rho (U² + W²).')
-            print('NASA report mast beta_m = 90 deg - nacelle angle.')
+            print('Fuselage angle of attack α_F = atan2(W, U).')
+            print('Wing freestream dynamic pressure q_WFS = 0.5 ρ (U² + W²).')
+            print('NASA mast angle βₘ = 90° − nacelle angle.')
             print('CR-166536 A-18–A-20 project hub airflow into mast axes; transpose the rotation for mast loads.')
             print('CG force moments use r × F with matched hub arms.')
-            print("Each rotor's advance ratio is hypot(U_HM, V_HM) / (Omega′ * R).")
+            print('Rotor advance ratio μ = hypot(U_HM, V_HM) / (Ω′R).')
             print('CR-166536 A-38 uses the resultant of T, H and Y for each rotor force coefficient.')
-            print('CR-166536 p. 25 and A-70 use mean mu and both C_RF values to correct wing AoA.')
+            print('CR-166536 p. 25 and A-70 use mean μ and both C_RF values to correct wing AoA.')
             print('CL/CD lookup requires AoA, flap and Mach coverage at each required mast endpoint.')
         elif not nasa:
             print('gamma = atan2(V_air_up, V_air_forward).')
@@ -4202,6 +4278,15 @@ def print_report_table(headers, rows):
     widths = [max(map(len, column)) for column in zip(*table)]
     for row in table:
         print('  '.join(cell.rjust(width) for cell, width in zip(row, widths)).rstrip())
+
+
+def report_blocker_items(details):
+    return [item.strip() for item in details.replace(' | ', '; ').split('; ') if item.strip()]
+
+
+def print_report_bullets(items, indent='  '):
+    for item in items:
+        print(f'{indent}• {item}')
 
 
 def transition_checkpoints(rows):
@@ -4248,6 +4333,50 @@ def report_nacelle_conversion(conversion, total_end_s):
                            [tuple(map(report_cell, row)) for row in samples])
 
 
+def report_hy_blockers(row):
+    """Show the gates the NASA equations reached, followed by the missing terms."""
+    if (row.get('body_velocity_reason') == BODY_VELOCITY_SKIP_REASON
+            or row.get('audit_record') == 'PREFLIGHT ONLY'
+            or row.get('phase2_hy_mode') == 'a31-reference'):
+        reason = (A31_HY_DISPLAY_REASON if row.get('phase2_hy_mode') == 'a31-reference'
+                  else row['blocker_in_plane_forces'])
+        print('Rotor H/Y force blockers')
+        print_report_bullets((reason,))
+        return
+
+    def symbols(label):
+        if label == H_BAR_BLOCKER:
+            return 'sourced H-bar inflow coefficient C₁R/L (CR-166536 p. A-30, Section 9)'
+        for plain, printed in (('lambda_i', 'λᵢ'), ('lambda_0', 'λ₀'), ('lambda', 'λ'), ('λ_i', 'λᵢ'),
+                               ('Omega prime', 'Ω′'), ('xi from', 'ξ from'), ('ratio mu', 'ratio μ'),
+                               ('density rho', 'density ρ'), ('solidity sigma', 'solidity σ'),
+                               ('tan(delta3)', 'tan(δ₃)'), ('Q6', 'Q₆')):
+            label = label.replace(plain, printed)
+        return label
+
+    groups = {}
+    for side in ('left', 'right'):
+        first = {}
+        for axis in ('h', 'y'):
+            for blocker in report_blocker_items(row.get(f'{side}_nasa_rotor_{axis}_first_blockers', '')):
+                first.setdefault(symbols(blocker), []).append(axis.upper())
+        first_lines = tuple((detail, '/'.join(axes)) for detail, axes in first.items())
+        unresolved = row.get(f'{side}_nasa_in_plane_missing_inputs', '')
+        missing = tuple(dict.fromkeys(map(symbols, report_blocker_items(unresolved))))
+        missing = tuple(item for item in missing if item not in first)
+        if first_lines or missing:
+            groups.setdefault((first_lines, missing), []).append(side.title())
+    if groups:
+        print('Rotor H/Y force blockers')
+    for (first_lines, missing), sides in groups.items():
+        print(f'  {" and ".join(sides)} {"rotors" if len(sides) == 2 else "rotor"}')
+        for detail, axes in first_lines:
+            print(f'    • First {axes} blocker — {detail}')
+        if missing:
+            print('    Missing inputs and derived terms')
+            print_report_bullets(missing, indent='    ')
+
+
 def report_phase2_missing_data(result, row):
     """Summarize independent gaps without repeating downstream unavailable loads."""
     def group(title, items):
@@ -4261,7 +4390,7 @@ def report_phase2_missing_data(result, row):
         if details:
             print(title)
             entries = {}
-            for entry in details.split(' | '):
+            for entry in report_blocker_items(details):
                 side, _, detail = entry.partition(' ')
                 if side in ('Left', 'Right'):
                     entries.setdefault(detail, []).append(side)
@@ -4269,7 +4398,13 @@ def report_phase2_missing_data(result, row):
                     entries.setdefault(entry, [])
             for detail, sides in entries.items():
                 prefix = ' and '.join(sides) + ' ' if sides else ''
-                print(f'  {prefix}{detail}')
+                if field == 'induced_inflow':
+                    label, _, missing = detail.partition(' — Missing or invalid: ')
+                    if missing:
+                        print(f'  {prefix}{label} — missing inputs for Fig. A1-3')
+                        print_report_bullets(missing.partition('. ')[0].split(', '), indent='    ')
+                        continue
+                print_report_bullets([prefix + detail])
 
     def rotor_gap(field):
         return any(row.get(f'{side}_{field}') is None for side in ('left', 'right'))
@@ -4281,7 +4416,8 @@ def report_phase2_missing_data(result, row):
     print('\nPHYSICS DATA STILL MISSING')
     pitch_enabled = row.get('pitch_enabled_quantities', '')
     if pitch_enabled:
-        print('Pitch-enabled calculations — ' + pitch_enabled.replace(' | ', ' · '))
+        print('Pitch-enabled calculations')
+        print_report_bullets(pitch_enabled.split(' | '))
     conversion = result.get('conversion')
     start_blocker = row.get('blocker_initial_state', '')
     supported_handoff = result['supported_handoff']
@@ -4319,7 +4455,7 @@ def report_phase2_missing_data(result, row):
     group_blockers('External hub airflow blockers', 'hub_airflow')
     group('Operating rotor speed', flow)
     group_blockers('Rotor-induced inflow λᵢ blockers', 'induced_inflow')
-    group_blockers('Rotor H/Y force blockers', 'in_plane_forces')
+    report_hy_blockers(row)
 
     forces = []
     if installed_load_missing('t'):
@@ -4417,7 +4553,8 @@ def report_timed_transition(result, audit_path=None, *, verbose=False, show_pitc
     if mode != 'STRICT' and status == 'UNAVAILABLE':
         if rows and rows[-1]['aero_reason']:
             blocker = blocker.replace(rows[-1]['aero_reason'], compact_aero_reason(rows[-1]), 1)
-        print(f'Run stopped — {blocker}')
+        print('Run stopped')
+        print_report_bullets(report_blocker_items(blocker))
 
     print('\nWHAT ADVANCED')
     if result['prescribed'] and elapsed > 0:
@@ -4437,12 +4574,11 @@ def report_timed_transition(result, audit_path=None, *, verbose=False, show_pitc
 
     if mode == 'STRICT' and outcome != 'COMPLETED':
         print('\nSTRICT-MODE GATE')
+        blockers = report_blocker_items(blocker)
         if audit['body_velocity_mode'] == 'SKIP':
-            print('Force-based advancement is blocked: ' + BODY_VELOCITY_SKIP_REASON)
-            if blocker != BODY_VELOCITY_SKIP_REASON:
-                print(blocker)
-        else:
-            print(blocker)
+            print('Force-based advancement is blocked')
+            blockers = [BODY_VELOCITY_SKIP_REASON, *(item for item in blockers if item != BODY_VELOCITY_SKIP_REASON)]
+        print_report_bullets(blockers)
     report_phase2_missing_data(result, audit)
     if verbose:
         report_phase2_details(result, audit)
@@ -4597,16 +4733,12 @@ def report_transition_checkpoint_details(checkpoints):
         ):
             for value in dict.fromkeys(row.get(key) for row in checkpoints if row.get(key)):
                 print(f'{label}: {value}')
-    for source in dict.fromkeys(row['aero_source'] for row in checkpoints):
-        print('Wing coefficient source: ' + source)
     if nasa:
         print('The NASA p. 25 correction applies to freestream AoA. Wake-immersed wing loads are outside this model.')
     print('Tilt is the nacelle direction. L/R shows both sides when they differ.')
     print('Lift is wing lift magnitude; net upward force uses the modeled vertical components.')
     for status in dict.fromkeys(row['aero_status'] for row in checkpoints):
         print('Wing model status: ' + status)
-    for reason in dict.fromkeys(row['aero_reason'] for row in checkpoints if row['aero_reason']):
-        print('Wing force limitation: ' + reason)
 
 
 def report_rotor_flow_inputs(row):
@@ -4687,8 +4819,6 @@ def report_rotor_flow_inputs(row):
              status_key=f'{side}_force_coefficient_status', source_key=f'{side}_force_coefficient_source')
         if row[f'{side}_in_plane_state_assumptions']:
             print(f'  {side.title()} operating inputs — {row[f"{side}_in_plane_state_assumptions"]}')
-        if row[f'{side}_nasa_in_plane_missing_inputs']:
-            print(f'  {side.title()} NASA in-plane inputs unavailable — {row[f"{side}_nasa_in_plane_missing_inputs"]}')
     # Raw external providers can document assumptions beyond the built-in ones shown above.
     if row.get('rotor_flow_assumptions') and row['body_rates_status'] != 'ASSUMED':
         print('Rotor-flow assumptions — ' + row['rotor_flow_assumptions'])
@@ -4733,7 +4863,8 @@ def report_inputs_and_assumptions(transition):
     if transition['rows']:
         report_rotor_flow_inputs(row)
         if row.get('rotor_flow_missing_inputs'):
-            print('  Unavailable rotor inputs or results — ' + row['rotor_flow_missing_inputs'])
+            print('  Unavailable rotor inputs or results')
+            print_report_bullets(row['rotor_flow_missing_inputs'].split(', '), indent='    ')
     else:
         print(f'  Heading  {row["heading_deg"]:g} deg true | {row.get("heading_status", "PRESCRIBED")}'
               f' | {row.get("heading_source", "TMPE Phase 2 fixed heading")}')
@@ -4980,8 +5111,13 @@ def report_transition_csvs(result, checkpoints, audit_path):
         for side in ('left', 'right'):
             selected = {name: row.get(f'{side}_{key}') for name, key in rotor_columns}
             missing_in_plane = row.get(f'{side}_nasa_in_plane_missing_inputs', '')
-            first_missing_input = (missing_in_plane.partition('; ')[0]
-                                   if None in (selected['mast_h_n'], selected['mast_y_n']) else '')
+            first_missing_input = ''
+            if None in (selected['mast_h_n'], selected['mast_y_n']):
+                first_blockers = (blocker for axis in ('h', 'y') if selected[f'mast_{axis}_n'] is None
+                                  for blocker in report_blocker_items(row.get(f'{side}_nasa_rotor_{axis}_first_blockers', '')))
+                first_missing_input = next(first_blockers, missing_in_plane.partition('; ')[0])
+                if row.get('body_velocity_reason') == BODY_VELOCITY_SKIP_REASON or row['audit_record'] == 'PREFLIGHT ONLY':
+                    first_missing_input = row['blocker_in_plane_forces']
             rotor_rows.append(dict(selected, **{key: row.get(key) for key in rotor_run_fields},
                                    phase2_time_s=row['phase2_time_s'], rotor_side=side,
                                    rotor_model=row['rotor_model'], trajectory_status=row['trajectory_status'],
@@ -5082,60 +5218,6 @@ def sample_nacelle_transition(takeoff_result, angle_pairs):
 
 
 def report_transition(result):
-    print('\nOPTIONAL NACELLE GEOMETRY SAMPLES')
-    # Old block replaced: explicit mode-specific coefficient and area reporting for wing/aero status
-    polar = result.get('polar')
-    row = result['rows'][-1] if result['rows'] else result.get('preflight_audit', {})
-    evaluated = row.get('aero_status') not in (None, 'UNAVAILABLE')
-    print('\nWING/AERO STATUS')
-    if polar is None:
-        print('Coefficients — ILLUSTRATIVE / ASSUMED CONSTANTS')
-        print('CL/CD — 0.50 / 0.08 | prescribed software-test inputs, not XV-15 data')
-        print('Reference area — XML wing area 169 ft² (15.7006 m²); separate from NASA 181 ft² polar area')
-    elif isinstance(polar, XV15WingPylonPolar):
-        print(f'Coefficient source — NASA report tables | {polar.status}')
-        print('CL/CD — applicable NASA AoA, Mach, mast and flap lookup; illustrative constants are not fallback values')
-        print('Reference area — NASA wing-pylon area 181 ft² (16.8153 m²); separate from XML 169 ft²')
-    else:
-        print(f'Coefficient source — {Path(polar.source).name} | {polar.status}')
-        print('Reference area — XML wing area 169 ft² (15.7006 m²); separate from NASA 181 ft² polar area')
-        if polar.user_source:
-            print(f'User-provided source metadata: {polar.user_source}')
-    if not evaluated:
-        print('Phase 2 wing forces — NOT EVALUATED')
-    else:
-        print(f"Wing forces — {row['aero_status']}")
-        angle = row['wing_alpha_deg']
-        aoa_status = row['wing_alpha_status']
-        print('Wing AoA — ' + (f'{report_cell(angle)}° | ' if angle is not None else '') + aoa_status)
-        if row.get('cl') is not None and row.get('cd') is not None:
-            print(f"Evaluated CL/CD — {row['cl']:g} / {row['cd']:g} | {row.get('aero_coefficient_source', 'Coefficient source unavailable')}")
-        if row.get('aero_reference_area_m2') is not None:
-            area_ft2 = row['aero_reference_area_m2'] / 0.09290304
-            print(f"Evaluated reference area — {area_ft2:.6g} ft² ({row['aero_reference_area_m2']:.6g} m²) | {row.get('aero_reference_area_source', 'Area source unavailable')}")
-    # Print summary of transition results, including evaluated CL/CD and provenance if available.
-    row = result['rows'][-1] if result.get('rows') else result.get('preflight_audit', {})
-    angle = row.get('wing_alpha_deg')
-    aoa_status = row.get('wing_alpha_status', 'UNAVAILABLE')
-    print(f"Wing AoA — {f'{report_cell(angle)}° | ' if angle is not None else ''}{aoa_status}")
-    if row.get('cl') is not None and row.get('cd') is not None:
-        print(f"Evaluated CL/CD — {row['cl']:g} / {row['cd']:g} | {row.get('aero_coefficient_source', 'Coefficient source unavailable')}")
-    if row.get('aero_reference_area_m2') is not None:
-        area_ft2 = row['aero_reference_area_m2'] / 0.09290304
-        print(f"Evaluated reference area — {area_ft2:.6g} ft² ({row['aero_reference_area_m2']:.6g} m²) | {row.get('aero_reference_area_source', 'Area source unavailable')}")
-    print('\nWING/AERO STATUS')
-    polar = result.get('polar')
-    if polar is None:
-        print('Coefficients — ILLUSTRATIVE / ASSUMED CONSTANTS')
-        print('CL/CD — 0.50 / 0.08 | prescribed software-test inputs, not XV-15 data')
-        print('Reference area — XML wing area 169 ft² (15.7006 m²); separate from NASA 181 ft² polar area')
-    elif isinstance(polar, XV15WingPylonPolar):
-        print(f'Coefficient source — NASA report tables | {polar.status}')
-        print('CL/CD — applicable NASA AoA, Mach, mast and flap lookup; illustrative constants are not fallback values')
-        print('Reference area — NASA wing-pylon area 181 ft² (16.8153 m²); separate from XML 169 ft²')
-    else:
-        print(f'Coefficient source — {Path(polar.source).name} | {polar.status}')
-        print('Reference area — XML wing area 169 ft² (15.7006 m²); separate from NASA 181 ft² polar area')
     print('\nOPTIONAL NACELLE GEOMETRY SAMPLES')
     state = result['starting_state']
     print('\n--- Initial aircraft state ---')
@@ -5278,7 +5360,7 @@ def report_xv15_calculations(aircraft, takeoff):
         print(f'  Total: {projection_status} — {format_number(forward)} / {format_number(up)} N')
 
 
-def report_data_status(takeoff, transition, aircraft, polar):
+def report_data_status(takeoff, aircraft, polar):
     print('\nMODEL RESULTS AND DATA STATUS')
     print('XV-15 flight validation: NOT VALIDATED; calculated results alone do not establish validation.')
     rotors = [takeoff[side] for side in ('left', 'right')]
@@ -5314,25 +5396,6 @@ def report_data_status(takeoff, transition, aircraft, polar):
         print(f"Phase 1 blocker: {takeoff['balance']['reason']}")
         if takeoff['elapsed_s'] == 0:
             print('Phase 1 takeoff not simulated.')
-    if polar is not None:
-        print(f'Wing coefficient table: {polar.status} — {Path(polar.source).name}')
-        if polar.user_source:
-            print(f'  User-provided source metadata: {polar.user_source}')
-    else:
-        print('Wing coefficients: ILLUSTRATIVE — Phase 2 uses constant CL/CD assumptions, not an AoA-based XV-15 polar.')
-    if transition['rows']:
-        row = transition['rows'][-1]
-        if row['wing_alpha_deg'] is not None:
-            print(f'Wing AoA (last Phase 2 evaluation): {row["wing_alpha_status"]} — '
-                  f'{format_quantity(row["wing_alpha_deg"], "deg")}')
-        elif polar is None:
-            print('Wing AoA (Phase 2): NOT CALCULATED by the constant-coefficient model.')
-        else:
-            print(f'Wing AoA (last Phase 2 evaluation): NOT CALCULATED — {row["aero_reason"]}')
-    else:
-        print('Wing AoA (Phase 2): NOT EVALUATED — no Phase 2 steps were evaluated.')
-    if transition['rows'] and transition['rows'][-1]['aero_reason']:
-        print(f"Last wing force evaluation: UNAVAILABLE — {transition['rows'][-1]['aero_reason']}")
     inputs = ('design_gross', 'nacelle_angle_deg', 'wing_area_ft2')
     if isinstance(polar, TransitionPolar):
         inputs += ('wing_incidence_deg',)
@@ -5504,14 +5567,133 @@ def report_takeoff_summary(result, duration_s):
         print(f'Reported alternating loads rose above C_T={HOVER_CT_ALTERNATING_LOAD_ONSET:g}. '
               f'Suggested hover maximum C_T≈{HOVER_CT_SUGGESTED_MAXIMUM:g} is specific to the hover evidence.')
     if motion['status'] != 'CALCULATED':
-        print(f"Phase 1 blocker — {balance['reason']}.")
+        print('Phase 1 blocker')
+        print_report_bullets(report_blocker_items(balance['reason']))
         if result['elapsed_s'] == 0:
             print('Phase 1 takeoff not simulated.')
+
+
+def report_tip_mach(row, *, evaluated):
+    print('\nROTOR TIP MACH')
+    print('Tip Mach is rotor tip speed divided by the local speed of sound (M_tip = ΩR/a).')
+    print('Advancing tip Mach includes aircraft airspeed and mast angle (NASA CR-166536 p. A-21).')
+    if not evaluated:
+        print('  Phase 2 tip Mach — NOT EVALUATED')
+        return
+    if 'air_speed_of_sound_mps' not in row:
+        print('  Phase 2 tip Mach — UNAVAILABLE (no rotor tip-speed evaluation)')
+        return
+
+    print(f'  Last evaluation at Phase 2 t = {row["phase2_time_s"]:g} s')
+    print('  Advancing tip Mach = √((Vₜ + ΩR cos βₘ)² + (ΩR sin βₘ)²) / a')
+    radius, temperature, sound_speed, airspeed = (row.get(key) for key in (
+        'rotor_radius_m', 'temperature_c', 'air_speed_of_sound_mps', 'rotor_cg_airspeed_mps'))
+    inputs = (('Rotor radius R', radius, 'm'), ('Air temperature', temperature, '°C'),
+              ('Local speed of sound a', sound_speed, 'm/s'), ('CG airspeed Vₜ', airspeed, 'm/s'))
+    for label, value, unit in inputs:
+        print(f'  {label} — {format_quantity(value, unit, places=4)}')
+    if airspeed is not None and row.get('body_velocity_mode') == 'SKIP':
+        print('  CG airspeed uses the ground-velocity and wind vectors directly.')
+
+    values = []
+    for side in ('left', 'right'):
+        shaft_tip_speed = row.get(f'{side}_rotor_shaft_tip_speed_mps')
+        shaft_tip_mach = shaft_tip_speed / sound_speed if None not in (shaft_tip_speed, sound_speed) else None
+        rpm, omega, mast, advancing = (row.get(f'{side}_{key}') for key in (
+            'rotor_rpm', 'rotor_omega_rad_s', 'beta_m_deg', 'rotor_tip_mach'))
+        numbers = (rpm, omega, mast, shaft_tip_speed, shaft_tip_mach, advancing)
+        values.append(tuple(f'{value:.6g}' if value is not None else '—' for value in numbers))
+    labels = ('Shaft RPM', 'Shaft Ω (rad/s)', 'Mast βₘ (°)', 'Shaft ΩR (m/s)', 'Shaft tip Mach', 'Advancing tip Mach')
+    print_report_table(('Rotor inputs and results', 'Left', 'Right'), list(zip(labels, *values)))
+    for side in ('left', 'right'):
+        reason = row.get(f'{side}_rotor_tip_mach_reason')
+        if reason:
+            print(f'  {side.title()} advancing tip Mach — UNAVAILABLE')
+            print_report_bullets(reason.split(', '), indent='    ')
+
+
+def report_coefficient_lookup(transition, polar):
+    rows = transition['rows']
+    nasa = isinstance(polar, XV15WingPylonPolar)
+    print('\nWING/AERO STATUS')
+    if nasa:
+        print(f'Coefficient model — {polar.source} wing-pylon lookup')
+        flap, flaperon = polar.flap_pair
+        print(f'  Flap {flap:g}° · flaperon {flaperon:g}°')
+    elif polar is None:
+        print('Coefficient model — illustrative software-test constants')
+    else:
+        print(f'Coefficient model — user polar {Path(polar.source).name} | {polar.status}')
+        if polar.user_source:
+            print(f'  Source metadata — {polar.user_source}')
+    if not rows:
+        print('  • CL — unavailable')
+        print('  • CD — unavailable')
+        print('  Phase 2 wing forces — NOT EVALUATED')
+        print_report_bullets(report_blocker_items(transition['first_blocker'] or transition['reason']), indent='    ')
+        return
+
+    def signature(row):
+        return tuple(row.get(f'{name}_lookup_{field}') for name in ('cl', 'cd')
+                     for field in ('kind', 'source', 'mach_band', 'interpolation'))
+
+    # Show the first query of each provenance type, plus the final query if it differs.
+    representatives = {}
+    for row in rows:
+        representatives.setdefault(signature(row), row)
+    queries = list(representatives.values())
+    query_fields = ('wing_alpha_deg', 'beta_m_deg', 'mach', 'cl', 'cd')
+    final = rows[-1]
+    if signature(final) != signature(queries[-1]) or any(final.get(key) != queries[-1].get(key)
+                                                        for key in query_fields):
+        queries.append(final)
+    labels = {'exact': 'NASA exact table entry', 'interpolated': 'NASA table interpolation',
+              'illustrative constant': 'illustrative constant', 'user table exact': 'exact user-table entry',
+              'user table interpolated': 'user-table interpolation (AoA)', 'unavailable': 'unavailable'}
+
+    def query_value(row, key, suffix=''):
+        value = row.get(key)
+        return 'unavailable' if value is None else f'{value:.6g}{suffix}'
+
+    for row in queries:
+        if polar is not None:
+            query = f"wing AoA {query_value(row, 'wing_alpha_deg', '°')}"
+            if nasa:
+                query += f" · mast βₘ {query_value(row, 'beta_m_deg', '°')} · Mach {query_value(row, 'mach')}"
+            print(f"  Query at Phase 2 t = {row['phase2_time_s']:g} s — {query}")
+            if row['wing_alpha_deg'] is not None:
+                print(f"    AoA basis — {row['wing_alpha_status']}")
+        shared_blocker = False
+        for name in ('cl', 'cd'):
+            value, kind = row.get(name), row[f'{name}_lookup_kind']
+            text = labels[kind] if value is None else f'{value:.6g} — {labels[kind]}'
+            if row.get(f'{name}_lookup_interpolation'):
+                text += f" ({row[f'{name}_lookup_interpolation']})"
+            print(f'  • {name.upper()} — {text}')
+            source = row.get(f'{name}_lookup_source')
+            if source:
+                print(f"    {'Source' if value is not None else 'Eligible tables'} — {source}")
+            if row.get(f'{name}_lookup_mach_band'):
+                for band in row[f'{name}_lookup_mach_band'].split(' | '):
+                    print(f'    Mach band — {band}')
+            reason = row.get(f'{name}_lookup_reason')
+            if reason:
+                print(f'    Blocker — {reason}')
+            elif value is None:
+                shared_blocker = True
+        if shared_blocker:
+            reason = row.get('aero_first_blocker') or compact_aero_reason(row)
+            for detail in report_blocker_items(reason):
+                print(f'    Lookup blocker — {detail}')
+    print(f"Wing forces at last evaluation — {final['aero_status']}")
+    if final['cl'] is not None and final['cd'] is not None:
+        print_report_bullets(report_blocker_items(final['aero_reason']))
 
 
 def report_status_summary(takeoff, transition, polar, *, verbose=False):
     evaluated = transition['rows']
     row = evaluated[-1] if evaluated else transition['preflight_audit']
+    hy_mode = transition.get('hy_mode')
     print('\nROTOR STATUS')
     rotor_rows = []
     for side in ('left', 'right'):
@@ -5524,11 +5706,10 @@ def report_status_summary(takeoff, transition, polar, *, verbose=False):
     for side in ('left', 'right'):
         rotor = takeoff[side]
         if rotor['value'] is None:
-            print(f"{side.title()} thrust blocker — {rotor['reason']}")
+            print(f'{side.title()} thrust blocker')
+            print_report_bullets(report_blocker_items(rotor['reason']))
     if not evaluated:
         print('Phase 2 rotor flow — NOT EVALUATED')
-        if transition.get('hy_mode') == 'equation':
-            print('H/Y equation mode — NOT EVALUATED')
     elif 'rotor_radius_m' in row:
         geometry = [('Radius (m)', 'rotor_radius_m'), ('Blades per rotor', 'rotor_blade_count'),
                     ('Solidity', 'rotor_solidity')]
@@ -5536,9 +5717,9 @@ def report_status_summary(takeoff, transition, polar, *, verbose=False):
         print_report_table([label for label, _ in geometry],
                            [tuple(report_cell(row.get(key)) for _, key in geometry)])
         print('External hub flow')
-        print_report_table(('Rotor', 'RPM', 'Tip (m/s)', 'Tip Mach', 'μ', 'λ₀', 'ξ (rad)'), [
+        print_report_table(('Rotor', 'Effective Ω′R (m/s)', 'μ', 'λ₀', 'ξ (rad)'), [
             (side.title(), *(report_cell(row.get(key)) for key in (
-                f'{side}_rotor_rpm', f'{side}_in_plane_effective_tip_speed_mps', f'{side}_rotor_tip_mach',
+                f'{side}_in_plane_effective_tip_speed_mps',
                 f'mu_{side}', f'{side}_in_plane_lambda_zero', f'{side}_wind_azimuth_rad')))
             for side in ('left', 'right')])
         if not verbose:
@@ -5551,40 +5732,41 @@ def report_status_summary(takeoff, transition, polar, *, verbose=False):
         blocker = row.get('body_rate_geometry_blocker')
         gate = transition['first_blocker'] or transition['reason']
         if blocker and blocker not in gate:
-            print(f'Prescribed-rate hub airflow blocker — {blocker}')
+            print('Prescribed-rate hub airflow blocker')
+            print_report_bullets(report_blocker_items(blocker))
         if all(row.get(f'{side}_rotor_rpm_status') == HELD_HOVER_RPM_STATUS for side in ('left', 'right')):
             print('RPM — XML-SOURCED / HELD FIXED (design hover input)')
         if row.get('rotor_flow_status'):
             print(f"Rotor inputs for wing AoA correction — {row['rotor_flow_status']}")
-        if transition.get('hy_mode') != 'a31-reference':
-            print('H/Y equation mode — NASA CR-166536' if transition.get('hy_mode') == 'equation' else 'H/Y forces')
-            print_report_table(('Rotor', 'H-bar (N)', 'Y-bar (N)', 'H (N)', 'H status', 'Y (N)', 'Y status',
-                                'C_RF', 'C_RF status'), [
-                (side.title(), report_cell(row.get(f'{side}_rotor_h_bar_n')), report_cell(row.get(f'{side}_rotor_y_bar_n')),
-                 report_cell(row.get(f'{side}_rotor_h_n')), row.get(f'{side}_rotor_h_status', ''),
-                 report_cell(row.get(f'{side}_rotor_y_n')), row.get(f'{side}_rotor_y_status', ''),
-                 report_cell(row.get(f'c_rf_{side}')), row.get(f'{side}_force_coefficient_status', ''))
-                for side in ('left', 'right')])
-    if transition.get('hy_mode') == 'a31-reference':
+    if hy_mode == 'equation':
+        print('H/Y equation mode — NASA CR-166536 method selected')
+    elif hy_mode == 'a31-reference':
+        print('H/Y mode — NASA A-31 reference display selected')
+    if not evaluated or hy_mode == 'a31-reference' or row.get('body_velocity_reason') == BODY_VELOCITY_SKIP_REASON:
+        print('NASA H/Y forces — NOT EVALUATED')
+    else:
+        force_keys = [f'{side}_nasa_rotor_{axis}_n' for side in ('left', 'right') for axis in ('h', 'y')]
+        calculated = [row[f'{key}_status'] for key in force_keys if row.get(key) is not None]
+        status = 'CALCULATED' if len(calculated) == 4 else 'PARTIAL' if calculated else 'UNAVAILABLE'
+        print(f'NASA H/Y forces — {status} ({len(calculated)} of 4 calculated)')
+        if any(map(illustrative_rotor_status, calculated)):
+            print('  • Includes illustrative loads')
+    if evaluated and 'rotor_radius_m' in row and hy_mode != 'a31-reference':
+        print_report_table(('Rotor', 'H-bar (N)', 'Y-bar (N)', 'H (N)', 'H status', 'Y (N)', 'Y status',
+                            'C_RF', 'C_RF status'), [
+            (side.title(), report_cell(row.get(f'{side}_rotor_h_bar_n')), report_cell(row.get(f'{side}_rotor_y_bar_n')),
+             report_cell(row.get(f'{side}_rotor_h_n')), row.get(f'{side}_rotor_h_status', ''),
+             report_cell(row.get(f'{side}_rotor_y_n')), row.get(f'{side}_rotor_y_status', ''),
+             report_cell(row.get(f'c_rf_{side}')), row.get(f'{side}_force_coefficient_status', ''))
+            for side in ('left', 'right')])
+    if hy_mode == 'a31-reference':
         time = row['phase2_time_s']
         print('\nA-31 REFERENCE DISPLAY' + (f' | Phase 2 t = {time:g} s' if time is not None else ''))
         XV15_TRIM_BENCHMARK['report_a31_hy_reference'](row)
 
-    print('\nWING/AERO STATUS')
-    if polar is None:
-        print('Coefficients — ILLUSTRATIVE / ASSUMED CONSTANTS')
-    else:
-        print(f'Coefficient source — {Path(polar.source).name} | {polar.status}')
-        if polar.user_source:
-            print(f'User-provided source metadata: {polar.user_source}')
-    if not evaluated:
-        print('Phase 2 wing forces — NOT EVALUATED')
-    else:
-        print(f"Wing forces — {row['aero_status']}")
-        angle = row['wing_alpha_deg']
-        aoa_status = row['wing_alpha_status']
-        print('Wing AoA — ' + (f'{report_cell(angle)}° | ' if angle is not None else '') + aoa_status)
+    report_tip_mach(row, evaluated=bool(evaluated))
 
+    report_coefficient_lookup(transition, polar)
     print('See the wide audit for per-step sources and blockers. Use --verbose for the detailed terminal report.')
 
 
@@ -5700,6 +5882,10 @@ def main(argv=None):
                         metavar='FLAP:FLAPERON', help='fixed NASA flap/flaperon pair in degrees (default 40:25)')
     parser.add_argument('--polar-source', help='source metadata for the supplied wing coefficient table')
     parser.add_argument('--transition-audit', type=Path, help='new CSV path; default output/stage2_audit_*.csv')
+    parser.add_argument('--plot', nargs='?', const='all', choices=('coefficients', 'history', 'all'),
+                        help='save NASA coefficient curves and/or run history as PNGs (requires Matplotlib)')
+    parser.add_argument('--plot-dir', type=Path, default=Path('output'),
+                        help='directory for optional PNG plots (default output)')
     parser.add_argument('--dt', type=float, help='integration timestep in seconds (default 0.1)')
     parser.add_argument('--ideal-rated-hover', action='store_true', help='separate conditional lossless rated-power hover estimate; not XV-15 predictions')
     parser.add_argument('--rotor-model', choices=('unsupported', 'prototype-fixed-ct', 'prototype-collective'),
@@ -6043,7 +6229,7 @@ def main(argv=None):
                           rotor_input_mode=rotor_input_mode, conversion_duration_s=args.conversion_duration)
         report_takeoff(result)
         report_xv15_calculations(aircraft, result)
-        report_data_status(result, transition, aircraft, polar)
+        report_data_status(result, aircraft, polar)
         report_inputs_and_assumptions(transition)
         print('\nTRANSITION EQUATIONS')
         report_transition_equations(simplified=polar is None, nasa=isinstance(polar, XV15WingPylonPolar),
@@ -6063,6 +6249,15 @@ def main(argv=None):
         flow = calculate_aoa(state, environment, aircraft.wing_incidence_deg)
         report_details(environment, aircraft, wing_aerodynamics(flow))
         report_aoa(state, aircraft, flow)
+    if args.plot:
+        try:
+            write_plots = runpy.run_path(str(PROJECT_DIR / 'tmpe_plots.py'))['write_plots']
+            for path in write_plots(args.plot, args.plot_dir, result, transition, XV15WingPylonPolar.read_tables):
+                print(f'Plot saved — {path}')
+        except ImportError as exc:
+            print(f'Plots unavailable — Matplotlib could not be loaded ({exc}).')
+        except (OSError, ValueError, csv.Error) as exc:
+            print(f'Plots unavailable — {exc}')
 
 
 if __name__ == "__main__":
