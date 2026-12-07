@@ -5871,6 +5871,39 @@ def report_tip_mach(row, *, evaluated, stop_reason=''):
             print_report_bullets((details.get(item, item) for item in reason.split(', ')), indent='    ')
 
 
+def check_nasa_wing_lookup():
+    """Check the known Appendix B point directly through the NASA polar loader."""
+    alpha, mast, mach = 0, 90, 0.1
+    flap_pair = (40, 25)
+    expected = (('CL', 1.18, 'Table 4-II p. B-37'), ('CD', 0.141, 'Table 4-IV p. B-42'))
+    print(f'{XV15WingPylonPolar.source} — standalone wing-pylon lookup')
+    print(f'Query — αW {alpha}° | βₘ {mast}° | Mach {mach:g} | flap {flap_pair[0]}° | flaperon {flap_pair[1]}°')
+    try:
+        polar = XV15WingPylonPolar.load(flap_pair)
+    except (OSError, ValueError) as exc:
+        print(f'FAIL — unable to load NASA wing-pylon data ({exc})')
+        return 1
+
+    trace = {}
+    selected, reason = polar.evaluate(alpha, mast, mach, allow_partial=True, trace=trace)
+    values = selected[0] if selected is not None else (None, None)
+    all_passed = True
+    for value, (name, expected_value, expected_source) in zip(values, expected):
+        prefix = f'{name.lower()}_lookup_'
+        kind, source = trace[prefix + 'kind'], trace[prefix + 'source']
+        passed = value == expected_value and kind == 'exact' and source == expected_source
+        all_passed &= passed
+        if value is None:
+            print(f'  {name} — unavailable | FAIL')
+            print(f"    {trace[prefix + 'reason'] or reason}")
+        else:
+            print(f"  {name} = {value:g} | {kind} | {source} | {'PASS' if passed else 'FAIL'}")
+        if not passed:
+            print(f'    Expected {expected_value:g} | exact | {expected_source}')
+    print('Overall — ' + ('PASS' if all_passed else 'FAIL'))
+    return 0 if all_passed else 1
+
+
 def report_coefficient_lookup(transition, polar):
     rows = transition['rows']
     nasa = isinstance(polar, XV15WingPylonPolar)
@@ -6113,8 +6146,11 @@ def main(argv=None):
                         help='prescribe initial ground-relative velocities in m/s for strict mode or a force demonstration')
     parser.add_argument('--transition-start-height-m', type=float, metavar='METERS',
                         help='prescribe initial height above ground; force demo can inherit an airborne Phase 1 fixture')
-    parser.add_argument('--trim-benchmark', action='store_true',
-                        help='compare the standalone TR-1195-1 p. A-31 trim point')
+    standalone = parser.add_mutually_exclusive_group()
+    standalone.add_argument('--trim-benchmark', action='store_true',
+                            help='compare the standalone TR-1195-1 p. A-31 trim point')
+    standalone.add_argument('--check-nasa-wing-lookup', action='store_true',
+                            help='check the exact NASA CL/CD table point at 0° AoA and 90° mast')
     parser.add_argument('--phase2-hy-mode', '--transition-hy-mode', choices=PHASE2_HY_MODES,
                         help='calculate per-rotor H/Y from CR-166536 (default) or display the fixed A-31 reference')
     parser.add_argument('--phase2-illustrative-hy', action='store_true',
@@ -6148,6 +6184,8 @@ def main(argv=None):
     parser.add_argument('--nacelle-schedule', nargs='+', default=[],
                         metavar='LEFT:RIGHT', help='untimed illustrative angle pairs in degrees; provisional range 0–90')
     args = parser.parse_args(argv)
+    if args.check_nasa_wing_lookup:
+        return check_nasa_wing_lookup()
     if args.phase2_illustrative_hy and args.phase2_hy_mode == 'a31-reference':
         parser.error('--phase2-illustrative-hy requires equation H/Y mode')
     hy_reference = None
@@ -6525,7 +6563,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
 
 
 # B. DETAILED VARIABLE WORD BANK
