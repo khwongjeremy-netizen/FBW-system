@@ -2456,7 +2456,7 @@ class TimedTransitionTests(unittest.TestCase):
                      '--transition-start-velocity', '15:0:0',
                      '--transition-audit', str(audit), '--conversion-duration', '3.17', '--transition-end', '45:90',
                      '--dt', '.01', '--polar-source', 'Pilot notes']
-            with patch('builtins.input', side_effect=['', '', '0', '', '', '0', '5', 'inf', '.25']) as prompts:
+            with patch('builtins.input', side_effect=['', '', '0', '', '', '-1', '5', 'inf', '.25']) as prompts:
                 with contextlib.redirect_stdout(output):
                     tmpe.main(flags)
             self.assertIn('Phase 1 takeoff duration (s)', prompts.call_args_list[5].args[0])

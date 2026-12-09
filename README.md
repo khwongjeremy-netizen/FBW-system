@@ -14,12 +14,15 @@ python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py'
 python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --diagnostics
 python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --verbose
 python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --duration 5 --conversion-duration 12 --transition-duration 10 --dt 0.1
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --animate
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --animation-export output/tmpe-flight.gif
 python3 -m unittest discover -s tests -v
 ```
 
 - The terminal run and CSV reports use the Python 3 standard library.
 - Optional plots require Matplotlib (`python3 -m pip install matplotlib`). Add `--plot coefficients` for the NASA wing-pylon curves and runtime lookup markers, `--plot history` for height, ground speeds, nacelle angles, wing lift and drag, and net vertical force, or `--plot` for both. TMPE saves the PNGs in `output/` by default. Use `--plot-dir PATH` to choose another directory. Unavailable run values appear as gaps.
-- The five environmental prompts have defaults. Set the Phase 1 takeoff time at the prompt or with `--duration`. The nacelles then ramp to their targets over 12 seconds by default. Set `--conversion-duration` to change this time. Phase 2 starts at conversion completion and runs for up to 10 seconds by default. Change its duration at the forward-flight prompt or with `--transition-duration`.
+- The optional animation opens after the reports with `--animate` and an interactive Matplotlib backend. Use Play, Reset, the phase timeline, and Playback speed to review recorded states. `--animation-export PATH.gif` writes a GIF with Matplotlib and Pillow and works without a display.
+- The educational duration defaults are 10 seconds for Phase 1, 12 seconds for conversion, and 10 seconds for Phase 2. Override them with `--duration`, `--conversion-duration`, or `--transition-duration`. A zero duration shows a single state for that phase, with the target nacelle angles applied immediately for zero-duration conversion.
 - During the prescribed conversion, TMPE holds the Phase 1 ending position and velocity and calculates only the nacelle angles. Normal output shows conversion completion and angle checkpoints even if Phase 2 is blocked. The Phase 2 audit CSV retains every evaluated flight timestep and records the conversion summary.
 - Diagnostics shows XML loading records and force-model blockers. Verbose adds equations and the secondary freestream AoA trace. Flags can be combined.
 - Without a Phase 2 mode flag, answer Yes for strict physics or No for the illustrative force demonstration. The demonstration can inherit an airborne Phase 1 software fixture, with its assumptions labeled in the terminal and audit CSV.

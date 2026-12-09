@@ -29,6 +29,7 @@ import argparse
 from bisect import bisect_left
 import csv
 import runpy
+import sys
 import tempfile
 import json
 import xml.etree.ElementTree as ET
@@ -1002,7 +1003,7 @@ def integrate_vertical(height_agl_m, vertical_velocity_mps, mass_kg, net_vertica
 
 def simulate_takeoff(aircraft, environment, duration_s=5.0, timestep_s=.1, force_provider=None,
                      *, rotor_model='unsupported', ct_override=None, collective_deg=None,
-                     ct_model=None, allow_illustrative=False):
+                     ct_model=None, allow_illustrative=False, capture_animation=False):
     """Run vertical-only motion; a supplied provider must establish forces each step.
 
     Provider(time, height, upward_velocity) returns left/right thrust and explicit
@@ -1039,6 +1040,31 @@ def simulate_takeoff(aircraft, environment, duration_s=5.0, timestep_s=.1, force
     mass = takeoff_mass_kg(aircraft.design_gross)
     time, height, velocity = 0.0, 0.0, 0.0
     history = []
+    animation_frames = [] if capture_animation else None
+
+    def record_frame():
+        angle = aircraft.nacelle_angle_deg
+        contact_status = 'GROUNDED' if height == 0 else 'AIRBORNE'
+        illustrative = force_provider is not None or any(
+            rotor['value'] is not None and (
+                rotor.get('ct_status') == 'ASSUMED' or illustrative_rotor_status(
+                    rotor.get('source_status') or rotor.get('calibration_status')))
+            for rotor in (left, right)
+        )
+        animation_frames.append(dict(
+            phase='Phase 1', simulation_time_s=time, height_agl_m=height,
+            forward_distance_m=0.0, lateral_distance_m=0.0, forward_velocity_mps=0.0,
+            lateral_velocity_mps=0.0, vertical_velocity_mps=velocity, pitch_attitude_deg=None,
+            roll_attitude_deg=None, heading_deg=None, left_nacelle_deg=angle, right_nacelle_deg=angle,
+            left=left.copy(), right=right.copy(), balance=balance.copy(), rotor_model=rotor_model,
+            external_force_provider=force_provider is not None,
+            trajectory_status='ILLUSTRATIVE / SOFTWARE-TEST ONLY' if illustrative else motion['status'],
+            contact_status=contact_status,
+            motion=dict(motion, height_agl_m=height, vertical_velocity_mps=velocity,
+                        value=None if motion['value'] is None else height,
+                        takeoff_status=contact_status if motion['status'] == 'CALCULATED' else motion['takeoff_status']),
+        ))
+
     left = rotor('left')
     right = rotor('right')
     while True:
@@ -1065,6 +1091,8 @@ def simulate_takeoff(aircraft, environment, duration_s=5.0, timestep_s=.1, force
                           takeoff_status='AIRBORNE' if height > 0 else 'GROUNDED')
         if balance['status'] == 'UNSUPPORTED':
             motion.update(status='UNSUPPORTED', reason=balance['reason'])
+        if animation_frames is not None:
+            record_frame()
         if motion['status'] != 'CALCULATED' or dt == 0:
             break
         time += dt
@@ -1072,14 +1100,19 @@ def simulate_takeoff(aircraft, environment, duration_s=5.0, timestep_s=.1, force
         # Record the force from the step ending at this state for the history plot.
         history.append(dict(time_s=time, net_vertical_force_n=balance.get('net_vertical_force_n'), **motion))
         if time >= duration_s:
+            if animation_frames is not None:
+                record_frame()
             break
-    return dict(left=left, right=right, balance=balance, motion=motion,
-                left_proprotor_thrust_n=left['value'], right_proprotor_thrust_n=right['value'],
-                takeoff_mass_kg=mass, elapsed_s=time, history=history,
-                other_vertical_force_n=other, nacelle_angle_deg=aircraft.nacelle_angle_deg,
-                rotor_model=rotor_model, external_force_provider=force_provider is not None,
-                excluded_loads=(COLLECTIVE_EXCLUSIONS if rotor_model == 'prototype-collective' else
-                                                       PROTOTYPE_EXCLUSIONS if prototype else None))
+    result = dict(left=left, right=right, balance=balance, motion=motion,
+                  left_proprotor_thrust_n=left['value'], right_proprotor_thrust_n=right['value'],
+                  takeoff_mass_kg=mass, elapsed_s=time, history=history,
+                  other_vertical_force_n=other, nacelle_angle_deg=aircraft.nacelle_angle_deg,
+                  rotor_model=rotor_model, external_force_provider=force_provider is not None,
+                  excluded_loads=(COLLECTIVE_EXCLUSIONS if rotor_model == 'prototype-collective' else
+                                                         PROTOTYPE_EXCLUSIONS if prototype else None))
+    if animation_frames is not None:
+        result['animation_frames'] = tuple(animation_frames)
+    return result
 
 
 @dataclass(frozen=True)
@@ -2331,6 +2364,15 @@ def resolve_xv15_flapping(state, derived, audit, *, force_status):
                           status=force_status, reason=reason)
 
 
+def xv15_mast_axes_body(sign, sin_beta, cos_beta, sin_phi, cos_phi):
+    """CR-166536 A-18/A-19 local mast axes expressed in body coordinates."""
+    return (
+        (cos_beta, -sign * sin_beta * sin_phi, sin_beta * cos_phi),
+        (0.0, sign * cos_phi, sin_phi),
+        (-sin_beta, -sign * cos_beta * sin_phi, cos_beta * cos_phi),
+    )
+
+
 def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps, up_mps, air_density,
                              *, rotor_mast_angles_deg=None, mast_angle_source=None, temperature_c=None,
                              cg_airspeed_mps=None, in_plane_mode=None, allow_illustrative_hy=False):
@@ -2595,13 +2637,13 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
             v_hb = sum_products((1, v), (r, x), (p, neg_z))
             w_hb = sum_products((1, w), (p, y_offset), (q, neg_x))
 
+        axes = xv15_mast_axes_body(sign, sin_beta, cos_beta, sin_phi, cos_phi) if axes_known else None
+
         def to_mast(ub, vb, wb):
-            vm = sum_products((sign * cos_phi, vb), (sin_phi, wb)) if phi_deg is not None else None
             if not axes_known:
+                vm = sum_products((sign * cos_phi, vb), (sin_phi, wb)) if phi_deg is not None else None
                 return None, vm, None
-            um = sum_products((cos_beta, ub), (-sign * sin_beta * sin_phi, vb), (sin_beta * cos_phi, wb))
-            wm = sum_products((-sin_beta, ub), (-sign * cos_beta * sin_phi, vb), (cos_beta * cos_phi, wb))
-            return um, vm, wm
+            return tuple(sum_products(*zip(axis, (ub, vb, wb))) for axis in axes)
 
         hub_u, hub_v, hub_w = to_mast(u_hb, v_hb, w_hb)
         hub_velocity_calculated_status = (ILLUSTRATIVE_CALCULATION if inputs.illustrative_hub_offsets else calculated_status)
@@ -3501,6 +3543,7 @@ def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=No
 
 
 PRESCRIBED_TRANSITION = 'PRESCRIBED KINEMATIC / ILLUSTRATIVE / UNVALIDATED'
+DEFAULT_TAKEOFF_DURATION_S = 10.0
 DEFAULT_CONVERSION_DURATION_S = 12.0
 DEFAULT_FORWARD_FLIGHT_DURATION_S = 10.0
 CONVERSION_STATE_ASSUMPTION = (
@@ -3842,7 +3885,17 @@ def checkpoint_targets(duration_s):
     return (2.5 * step for step in range(1, math.ceil(duration_s / 2.5)))
 
 
-def prescribe_nacelle_conversion(handoff, start_angles, end_angles, duration_s, timestep_s):
+def animation_state_fields(state):
+    """Copy the retained state in TMPE's heading-aligned frame."""
+    return dict(simulation_time_s=state.elapsed_s, height_agl_m=state.height_agl_m,
+                forward_distance_m=state.forward_distance_m, lateral_distance_m=state.lateral_distance_m,
+                forward_velocity_mps=state.forward_velocity_mps, lateral_velocity_mps=state.lateral_velocity_mps,
+                vertical_velocity_mps=state.vertical_velocity_mps, pitch_attitude_deg=state.pitch_attitude_deg,
+                roll_attitude_deg=state.roll_attitude_deg, heading_deg=state.heading_deg,
+                left_nacelle_deg=state.left_nacelle_angle_deg, right_nacelle_deg=state.right_nacelle_angle_deg)
+
+
+def prescribe_nacelle_conversion(handoff, start_angles, end_angles, duration_s, timestep_s, *, capture_animation=False):
     """Sample the angle schedule and carry the original position and velocity through it."""
     conversion = dict(requested_s=duration_s, elapsed_s=0.0, status='BLOCKED', reason='',
                       checkpoints=[])
@@ -3851,6 +3904,12 @@ def prescribe_nacelle_conversion(handoff, start_angles, end_angles, duration_s, 
             validate_transition_angle(angle)
     except ValueError:
         conversion['reason'] = 'Nacelle conversion requires valid left and right starting angles (--transition-start)'
+        if capture_animation:
+            conversion['animation_frames'] = (dict(
+                animation_state_fields(handoff), phase='Conversion', conversion_time_s=0.0,
+                conversion_status=conversion['status'], conversion_reason=conversion['reason'],
+                trajectory_status='NOT ADVANCED',
+            ),)
         return handoff, conversion
 
     times = {0.0, duration_s}
@@ -3863,6 +3922,21 @@ def prescribe_nacelle_conversion(handoff, start_angles, end_angles, duration_s, 
         left, right = nacelle_angles_at_time(start_angles, end_angles, time, duration_s)
         conversion['checkpoints'].append(dict(conversion_time_s=time, left_nacelle_deg=left, right_nacelle_deg=right))
     conversion.update(elapsed_s=duration_s, status='COMPLETED')
+    if capture_animation:
+        frame = dict(animation_state_fields(handoff), phase='Conversion',
+                     conversion_status=conversion['status'], conversion_reason=CONVERSION_STATE_ASSUMPTION,
+                     trajectory_status='PRESCRIBED NACELLES / HELD POSITION')
+        frames = []
+        step, time = 0, 0.0
+        while True:
+            left, right = nacelle_angles_at_time(start_angles, end_angles, time, duration_s)
+            frames.append(dict(frame, simulation_time_s=handoff.elapsed_s + time, conversion_time_s=time,
+                               left_nacelle_deg=left, right_nacelle_deg=right))
+            if time == duration_s:
+                break
+            step += 1
+            time = min(step * timestep_s, duration_s)
+        conversion['animation_frames'] = tuple(frames)
     return replace(handoff, elapsed_s=handoff.elapsed_s + duration_s,
                    left_nacelle_angle_deg=end_angles[0], right_nacelle_angle_deg=end_angles[1]), conversion
 
@@ -3876,7 +3950,7 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                         body_rate_mode_source='', illustrative_hub_offsets_m=None,
                         body_velocity_mode=None, body_velocity_mode_source='',
                         pitch_mode=None, fixed_test_pitch_deg=None, pitch_mode_source='',
-                        hy_mode=None, allow_illustrative_hy=False, hy_reference=None):
+                        hy_mode=None, allow_illustrative_hy=False, hy_reference=None, capture_animation=False):
     """Integrate available forces or evaluate an explicit constant-velocity schedule.
 
     A rotor_flow_provider(state, environment) may supply XV15RotorInputs or
@@ -3916,13 +3990,12 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
         raise ValueError('Phase 2 body velocity mode must be calculate or skip')
     skip_body_velocity = body_velocity_mode == 'skip'
     use_rotor_provider = rotor_flow_provider is not None and not skip_body_velocity
-    durations = [('Phase 2 duration', duration_s), ('Timestep', timestep_s)]
+    require_finite('Phase 2 duration', duration_s, 0)
+    require_finite('Timestep', timestep_s, 0)
+    if timestep_s == 0:
+        raise ValueError('Timestep must be positive')
     if conversion_duration_s is not None:
-        durations.append(('Nacelle conversion duration', conversion_duration_s))
-    for label, value in durations:
-        require_finite(label, value, 0)
-        if value == 0:
-            raise ValueError(f'{label} must be positive')
+        require_finite('Nacelle conversion duration', conversion_duration_s, 0)
     left_end, right_end = map(validate_transition_angle, end_angles)
     for label, value in (('roll', roll_attitude_deg), ('heading', heading_deg)):
         if value is not None:
@@ -3972,7 +4045,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     retained_handoff, conversion = handoff, None
     if conversion_duration_s is not None:
         retained_handoff, conversion = prescribe_nacelle_conversion(
-            handoff, (left_start, right_start), (left_end, right_end), conversion_duration_s, timestep_s)
+            handoff, (left_start, right_start), (left_end, right_end), conversion_duration_s, timestep_s,
+            capture_animation=capture_animation)
     nasa = isinstance(polar, XV15WingPylonPolar)
     legacy = force_demonstration is None
     wants_demo = (not nasa or illustrative_rotor_flow) if legacy else force_demonstration
@@ -4000,6 +4074,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     result = dict(final_state=state, elapsed_s=0.0, requested_s=duration_s, rows=[], simplified=polar is None,
                   status='UNAVAILABLE', reason='', first_blocker='', prescribed=prescribed, force_advanced_axes=(),
                   hy_mode=hy_mode)
+    if capture_animation:
+        result['animation_wing_force_basis'] = 'body' if nasa and not (demonstration and illustrative_rotor_flow) else 'planar'
     if demonstration:
         if nasa:
             result['force_model'] = 'Planar rotor-force projection, NASA wing-pylon lift/drag and weight.'
@@ -4427,6 +4503,64 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                    state_update_dt_s=dt, state_update_status='PLANAR CONSTANT-ACCELERATION DEMONSTRATION')
         time = next_time
     return result
+
+
+def build_animation_trace(environment, takeoff, transition, *, phase1_duration, phase2_duration):
+    """Package optional takeoff/conversion samples and existing Phase 2 audit states."""
+    conversion = transition.get('conversion') or {}
+    frames = [frame.copy() for samples in (takeoff.get('animation_frames', ()),
+                                          conversion.get('animation_frames', ())) for frame in samples]
+    retained = transition['final_state']
+    rows = transition['rows']
+    if rows:
+        for row in rows:
+            attitude = replace(retained, pitch_attitude_deg=row['pitch_attitude_deg'],
+                               roll_attitude_deg=row['roll_attitude_deg'])
+            frames.append(dict(row, phase='Phase 2', level_to_body=transition_body_rotation(attitude),
+                               wing_force_basis=transition.get('animation_wing_force_basis')))
+    else:
+        preflight = transition['preflight_audit']
+        frames.append(dict(
+            preflight | animation_state_fields(retained), phase='Phase 2', level_to_body=None,
+            wing_force_basis=None, requested_pitch_attitude_deg=preflight.get('pitch_attitude_deg'),
+            pitch_attitude_status='UNAVAILABLE', pitch_attitude_reason='Phase 2 start rejected. Phase 1 state retained.',
+            requested_heading_deg=preflight.get('heading_deg'), heading_status='PHASE 1 RETAINED STATE',
+        ))
+    for frame in frames:
+        phase = frame['phase']
+        if phase == 'Phase 1':
+            frame['excluded_loads'] = takeoff['excluded_loads']
+        for side, sign in (('left', -1), ('right', 1)):
+            nacelle = rotor_input_number(frame.get(f'{side}_nacelle_deg'))
+            mast = frame.get(f'{side}_beta_m_deg')
+            tilt = frame.get('lateral_mast_tilt_deg')
+            if phase == 'Phase 1':
+                frame[f'{side}_thrust_body_n'] = rotor_force_body_n(frame[side]['value'], nacelle)
+            if phase == 'Conversion':
+                mast = None if nacelle is None else 90 - nacelle
+                tilt = XV15_LATERAL_MAST_TILT_DEG
+            force_axes = None
+            if mast is not None and tilt is not None:
+                beta, phi = map(math.radians, (mast, tilt))
+                u, v, w = xv15_mast_axes_body(sign, math.sin(beta), 0.0 if mast == 90 else math.cos(beta),
+                                             math.sin(phi), 0.0 if abs(tilt) == 90 else math.cos(phi))
+                force_axes = (tuple(-value for value in u), v, tuple(-value for value in w))
+            frame[f'{side}_mast_force_axes_body'] = force_axes
+            frame[f'{side}_mast_axis_body'] = (rotor_force_body_n(1.0, nacelle)
+                                               if force_axes is None else force_axes[2])
+    wind_speed = rotor_input_number(environment.windspeed)
+    wind_from = rotor_input_number(environment.winddirection)
+    wind = (wind_velocity_ned(wind_speed, wind_from) if None not in (wind_speed, wind_from) and wind_speed >= 0
+            else None)
+    return dict(
+        frames=tuple(frames),
+        phase_durations={'Phase 1': phase1_duration, 'Conversion': conversion.get('requested_s'),
+                         'Phase 2': phase2_duration},
+        phase_elapsed={'Phase 1': takeoff['elapsed_s'], 'Conversion': conversion.get('elapsed_s', 0.0),
+                       'Phase 2': transition['elapsed_s']},
+        wind_speed_mps=wind_speed, wind_from_deg=wind_from, wind_velocity_ned_mps=wind,
+        transition_status=transition['status'], transition_reason=transition['reason'],
+    )
 
 
 def report_transition_equations(simplified=False, nasa=False, prescribed=False, *, staged_conversion=False,
@@ -6106,7 +6240,8 @@ def main(argv=None):
     parser.add_argument('-v', '--verbose', action='store_true',
                         help='show detailed checkpoints, model inputs, assumptions, equations and secondary AoA trace')
     parser.add_argument('--diagnostics', action='store_true', help='show XML sources and takeoff blockers')
-    parser.add_argument('--duration', '--phase1-duration', type=float, help='Phase 1 duration in seconds')
+    parser.add_argument('--duration', '--phase1-duration', type=float,
+                        help=f'Phase 1 takeoff duration in seconds (default {DEFAULT_TAKEOFF_DURATION_S:g})')
     parser.add_argument('--conversion-duration', type=float, default=DEFAULT_CONVERSION_DURATION_S,
                         help=f'prescribed nacelle conversion duration in seconds (default {DEFAULT_CONVERSION_DURATION_S:g})')
     parser.add_argument('--transition-duration', type=float,
@@ -6174,6 +6309,10 @@ def main(argv=None):
                         help='save NASA coefficient curves and/or run history as PNGs (requires Matplotlib)')
     parser.add_argument('--plot-dir', type=Path, default=Path('output'),
                         help='directory for optional PNG plots (default output)')
+    parser.add_argument('--animate', action='store_true',
+                        help='open the run animation after reporting (requires an interactive Matplotlib backend)')
+    parser.add_argument('--animation-export', type=Path, metavar='PATH',
+                        help='save the run animation as a GIF (requires Matplotlib and Pillow)')
     parser.add_argument('--dt', type=float, help='integration timestep in seconds (default 0.1)')
     parser.add_argument('--ideal-rated-hover', action='store_true', help='separate conditional lossless rated-power hover estimate; not XV-15 predictions')
     parser.add_argument('--rotor-model', choices=('unsupported', 'prototype-fixed-ct', 'prototype-collective'),
@@ -6304,10 +6443,11 @@ def main(argv=None):
         if not math.isfinite(args.prototype_ct) or args.prototype_ct < 0:
             parser.error('--prototype-ct must be finite and nonnegative')
     for flag, value in (('--duration', args.duration), ('--conversion-duration', args.conversion_duration),
-                        ('--transition-duration', args.transition_duration),
-                        ('--dt', args.dt)):
-        if value is not None and (not math.isfinite(value) or value <= 0):
-            parser.error(f'{flag} must be finite and positive')
+                        ('--transition-duration', args.transition_duration)):
+        if value is not None and (not math.isfinite(value) or value < 0):
+            parser.error(f'{flag} must be finite and nonnegative')
+    if args.dt is not None and (not math.isfinite(args.dt) or args.dt <= 0):
+        parser.error('--dt must be finite and positive')
     for label, value in (('--transition-pitch-deg', args.transition_pitch_deg),
                          ('--transition-roll-deg', args.transition_roll_deg),
                          ('--transition-heading-deg', args.transition_heading_deg)):
@@ -6411,17 +6551,17 @@ def main(argv=None):
                                   allow_illustrative=args.allow_illustrative_collective)
     durations = []
     for stage, duration, default in (
-        ('Phase 1 takeoff', args.duration, None),
+        ('Phase 1 takeoff', args.duration, DEFAULT_TAKEOFF_DURATION_S),
         ('Phase 2 forward-flight', args.transition_duration, DEFAULT_FORWARD_FLIGHT_DURATION_S),
     ):
-        while duration is None or duration <= 0:
+        while duration is None:
             duration = ask_float(f'{stage} duration (s)', default=default, minimum=0)
-            if duration is None or duration == 0:
-                print('Enter a positive duration.')
         durations.append(duration)
     phase1_duration, phase2_duration = durations
+    capture_animation = args.animate or args.animation_export is not None
     result = simulate_takeoff(aircraft, environment, phase1_duration, args.dt,
-                              rotor_model=args.rotor_model, ct_override=args.prototype_ct, **collective_options)
+                              rotor_model=args.rotor_model, ct_override=args.prototype_ct,
+                              capture_animation=capture_animation, **collective_options)
     body_velocity_mode = args.transition_body_velocity_mode
     body_velocity_mode_source = '--transition-body-velocity-mode' if body_velocity_mode else 'TMPE CLI default'
     if mode_option is None:
@@ -6513,7 +6653,8 @@ def main(argv=None):
                                          body_velocity_mode=body_velocity_mode,
                                          body_velocity_mode_source=body_velocity_mode_source,
                                          conversion_duration_s=args.conversion_duration, hy_mode=hy_mode,
-                                         allow_illustrative_hy=args.phase2_illustrative_hy, hy_reference=hy_reference)
+                                         allow_illustrative_hy=args.phase2_illustrative_hy, hy_reference=hy_reference,
+                                         capture_animation=capture_animation)
     except ValueError as exc:
         parser.error(str(exc))
     audit_rows = transition['rows'] or [transition['preflight_audit']]
@@ -6560,6 +6701,19 @@ def main(argv=None):
             print(f'Plots unavailable — Matplotlib could not be loaded ({exc}).')
         except (OSError, ValueError, csv.Error) as exc:
             print(f'Plots unavailable — {exc}')
+    if capture_animation:
+        try:
+            # Programmatic callers can load this script from outside the engine directory.
+            sys.path.insert(0, str(PROJECT_DIR))
+            try:
+                show_animation = runpy.run_path(str(PROJECT_DIR / 'tmpe_animation.py'))['show_animation']
+            finally:
+                sys.path.pop(0)
+            trace = build_animation_trace(environment, result, transition, phase1_duration=phase1_duration,
+                                          phase2_duration=phase2_duration)
+            show_animation(trace, export_path=args.animation_export, display=args.animate)
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            print(f'Animation unavailable — {exc}')
 
 
 if __name__ == "__main__":
