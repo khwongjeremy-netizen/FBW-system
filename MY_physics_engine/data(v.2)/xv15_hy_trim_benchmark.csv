@@ -20,19 +20,19 @@ aircraft,sideslip_deg,SIDESLIP ANGLE,0.000,deg,NASA CR-166537 / TR-1195-1,A-31,r
 aircraft,roll_deg,ROLL ANGLE,0.000,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0,rad,
 aircraft,yaw_deg,YAW ANGLE,0.000,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0,rad,
 aircraft,flight_path_deg,FLIGHT PATH ANGLE,0.000,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0,rad,
-aircraft,density_slug_ft3,AIR DENSITY,0.2377E-02,slug/ft³,NASA CR-166537 / TR-1195-1,A-31,reported,1.225055451321,kg/m³,Existing A-31 scan transcription; consistent with the printed dynamic pressure.
+aircraft,density_slug_ft3,AIR DENSITY,0.2377E-02,slug/ft³,NASA CR-166537 / TR-1195-1,A-31,reported,1.225055451321,kg/m³,Verified on the page scan. The indexed text misreads this as 0.2373E-02.
 aircraft,ambient_temp_printed_deg_r,AMBIENT TEMP,288.16,DEG-R,NASA CR-166537 / TR-1195-1,A-31,reported,,,Printed label retained. The physical temperature scale is unresolved.
 aircraft,ambient_temperature_scale,AMBIENT TEMP,,temperature scale,NASA CR-166537 / TR-1195-1,A-31,UNRESOLVED,,,The printed 288.16 DEG-R entry is inconsistent with the separately reported 15.00 DEG-C.
-aircraft,outside_temp_c,OUTSIDE AIR TEMP,15.00,deg C,NASA CR-166537 / TR-1195-1,A-31,reported,,,
+aircraft,outside_temp_c,OUTSIDE AIR TEMP,15.00,deg C,NASA CR-166537 / TR-1195-1,A-31,reported,288.15,K,
 controls,collective_pilot_in,COL (+),4.4897,in,NASA CR-166537 / TR-1195-1,A-31,reported,0.11403838,m,
 controls,longitudinal_pilot_in,LONG (FWD),5.3990,in,NASA CR-166537 / TR-1195-1,A-31,reported,0.1371346,m,
 controls,lateral_pilot_in,LAT (LHD),4.8000,in,NASA CR-166537 / TR-1195-1,A-31,reported,0.12192,m,
-controls,pedal_pilot_in,PEDAL (RT),2.3000,in,NASA CR-166537 / TR-1195-1,A-31,reported,0.05842,m,
+controls,pedal_pilot_in,PEDAL (RT),2.5000,in,NASA CR-166537 / TR-1195-1,A-31,reported,0.0635,m,
 both_rotors,h_lbf,H-FORCE,147.18,lbf,NASA CR-166537 / TR-1195-1,A-31,reported,654.689257334,N,Positive in each rotor local mast-axis convention. Comparison target.
 both_rotors,y_lbf,Y-FORCE,29.77,lbf,NASA CR-166537 / TR-1195-1,A-31,reported,132.4235574863,N,Positive in each rotor local mast-axis convention. Comparison target.
 both_rotors,tip_speed_fps,TIP SPEED,902.1,ft/s,NASA CR-166537 / TR-1195-1,A-31,reported,274.96008,m/s,Advancing tip speed.
 both_rotors,tip_mach,BLADE TIP MACH NO.,0.8080,1,NASA CR-166537 / TR-1195-1,A-31,reported,,,
-both_rotors,advance_ratio,ADVANCE RATIO,0.1697,1,NASA CR-166537 / TR-1195-1,A-31,reported,,,Existing A-31 scan transcription.
+both_rotors,advance_ratio,ADVANCE RATIO,0.1697,1,NASA CR-166537 / TR-1195-1,A-31,reported,,,Verified on the page scan. The indexed text misplaces the longitudinal flapping value in this row.
 both_rotors,total_inflow_ratio,INFLOW RATIO,0.0611,1,NASA CR-166537 / TR-1195-1,A-31,reported,,,
 both_rotors,ct,COEFF THRUST,0.006518,1,NASA CR-166537 / TR-1195-1,A-31,reported,,,Comparison target.
 both_rotors,cp,COEFF POWER,0.000556,1,NASA CR-166537 / TR-1195-1,A-31,reported,,,Existing A-31 scan transcription.

@@ -1,35 +1,53 @@
-field,value,units,report,printed_page,status,runtime_use,notes
-MUL0,,1,CR-166536,A-6 / A-29,UNRESOLVED,calculate_xv15_inflow_distribution,Lower advance-ratio breakpoint. Numerical XV-15 input not verified.
-MUH1,,1,CR-166536,A-6 / A-29,UNRESOLVED,calculate_xv15_inflow_distribution,Upper advance-ratio breakpoint. Numerical XV-15 input not verified.
-KMU1,,1,CR-166536,A-6 / A-29,UNRESOLVED,calculate_xv15_inflow_distribution,Low-speed forward/sideward blend. Numerical XV-15 input not verified.
-KMU2,,1,CR-166536,A-6 / A-29,UNRESOLVED,calculate_xv15_inflow_distribution,Mid-range slope. Numerical XV-15 input not verified.
-KMUSF,,1,CR-166536,A-6 / A-29,UNRESOLVED,calculate_xv15_inflow_distribution,Low-speed sideward coefficient. Numerical XV-15 input not verified.
-K_R/L,,1,CR-166536,A-29,CALCULATED,calculate_xv15_inflow_distribution,Uses local advance ratio and fuselage sideslip. Continuous limits used at interval boundaries.
-GECON1,1.5629,1,CR-166537,16,REPORTED,calculate_xv15_inflow_corrections,Ground effect amplitude in the fit for G.
-GECON2,-2.9119,1,CR-166537,16,REPORTED,calculate_xv15_inflow_corrections,Ground effect exponent multiplier of the hub height to rotor diameter ratio.
-GEWASH,,s/ft,CR-166536,14 / A-23,UNRESOLVED,calculate_xv15_inflow_corrections,Speed multiplier in the exponential formula. Numerical XV-15 input not verified.
-SFWASH,,ft/s,CR-166536,A-9 / A-23,UNRESOLVED,calculate_xv15_inflow_corrections,Body forward-speed threshold for tandem bypass. Numerical XV-15 input not verified.
-ground_washout_cutoff,0.001,1,CR-166536,A-23,REPORTED,calculate_xv15_inflow_corrections,Ground-effect bypass applies at or below this WASHOUT value.
-ground_effect_washed_out_speed,30,ft/s,CR-166536,14,REPORTED,calculate_xv15_inflow_corrections,Report states ground effect is completely washed out at and above this forward speed.
-ground_effect_washed_out_speed_si,9.144,m/s,CR-166536,14,CALCULATED,calculate_xv15_inflow_corrections,Convert 30 ft/s by 0.3048 m/ft.
-G,,1,CR-166536,14 / A-23,CALCULATED,calculate_xv15_inflow_corrections,Uses hub height and rotor radius or documented washout bypass.
-WASHOUT,,1,CR-166536,14 / A-23,CALCULATED,calculate_xv15_inflow_corrections,Uses body U and V and GEWASH. Exactly one at zero horizontal speed.
-X_SS_zero_advance_ratio,0.06,1,CR-166536,14,REPORTED,calculate_xv15_inflow_corrections,Reported zero of the side-by-side correction.
-X_SS,,1,CR-166536,14 / 16 / A-6 / A-23,UNRESOLVED,calculate_xv15_inflow_corrections,General Table 1-III lookup requires verified numerical knots. The plotted curve is retained as provenance only.
-X_SF,,1,CR-166536,14 / 16 / A-6 / A-23,UNRESOLVED,calculate_xv15_inflow_corrections,General Table 1-II lookup requires verified numerical knots. Leading rotor and zero lateral flow have zero correction.
-u_bar,,1,CR-166536,A-23,CALCULATED,calculate_xv15_inflow_corrections,Average body-axis longitudinal hub velocity normalized with right rotor tip speed.
-v_bar,,1,CR-166536,A-23,CALCULATED,calculate_xv15_inflow_corrections,Average body-axis lateral hub velocity normalized with right rotor tip speed.
-Q3,,1,CR-166536,13 / A-24,CALCULATED,calculate_xv15_induced_inflow,Thrust divided by two times the square of tip loss factor times DN for nonnegative thrust.
-Q5,,1,CR-166536,13 / A-24,CALCULATED,calculate_xv15_induced_inflow,Wake correction coefficient for the current thrust and advance ratio.
-inflow_lambda_squared_factor,0.866,1,CR-166536,13 / A-24,REPORTED,calculate_xv15_induced_inflow,Hover correlation factor on the square of total inflow.
-inflow_wake_coefficient,0.6,1,CR-166536,13 / A-24,REPORTED,calculate_xv15_induced_inflow,Wake correction numerator coefficient.
-inflow_relaxation_new,0.7,1,CR-166536,A-24,REPORTED,calculate_xv15_induced_inflow,Weight on the new total-inflow iterate.
-inflow_relaxation_old,0.3,1,CR-166536,A-24,REPORTED,calculate_xv15_induced_inflow,Weight on the previous total-inflow iterate.
-inflow_iteration_test_limit,20,count,CR-166536,A-24,REPORTED,calculate_xv15_induced_inflow,Printed counter limit for the convergence test. The next iteration triggers the exit branch.
-inflow_convergence_relative,0.001,1,CR-166536,A-24,REPORTED,calculate_xv15_induced_inflow,Relative convergence coefficient on absolute induced inflow.
-inflow_convergence_absolute,0.00001,1,CR-166536,A-24,REPORTED,calculate_xv15_induced_inflow,Absolute convergence tolerance in the indexed diagram transcription.
-inflow_A24_wake_grouping,,1,CR-166536,13 / A-24,UNRESOLVED,calculate_xv15_induced_inflow,Indexed A-24 diagram renders the wake-term sign and grouping differently. Report-mode denominator uses the explicit isolated-rotor expression on p. 13.
-lambda_i,,1,CR-166536,13–14 / A-24,CALCULATED,calculate_xv15_induced_inflow,Condition-dependent induced inflow from the inner iteration for independently supplied thrust.
-lambda,,1,CR-166536,A-20 / A-24,CALCULATED,resolve_xv15_induced_inflow,Total inflow is the sum of axial freestream and induced ratios.
-W_i,,ft/s,CR-166536,A-11 / A-25,CALCULATED,calculate_xv15_rotor_flow,Induced velocity is induced inflow times corrected rotor tip speed. TMPE evaluates in m/s.
-coupled_T2_iteration,,lbf,CR-166536,A-24–A-25,UNRESOLVED,calculate_xv15_induced_inflow,Complete coupled rotor thrust loop and maximum thrust table are outside the prescribed-thrust inner calculation.
+field,value,units,report,printed_page,status,runtime_use,notes,lookup_coordinate
+MUL0,0.1067,1,CR-166536,B-18,REPORTED,calculate_xv15_inflow_distribution,Lower advance-ratio breakpoint in A-29.,
+MUH1,0.5733,1,CR-166536,B-18,REPORTED,calculate_xv15_inflow_distribution,Upper advance-ratio breakpoint in A-29.,
+KMU1,17.807,1,CR-166536,B-18,REPORTED,calculate_xv15_inflow_distribution,Low-speed forward/sideward blend in A-29.,
+KMU2,-0.561,1,CR-166536,B-18,REPORTED,calculate_xv15_inflow_distribution,Mid-range slope in A-29.,
+KMUSF,6.0,1,CR-166536,B-18,REPORTED,calculate_xv15_inflow_distribution,Low-speed sideward coefficient in A-29.,
+K_R/L,,1,CR-166536,A-29,CALCULATED,calculate_xv15_inflow_distribution,Uses local advance ratio and fuselage sideslip. Continuous limits used at interval boundaries.,
+GECON1,1.5629,1,CR-166537,16,REPORTED,calculate_xv15_inflow_corrections,Ground effect amplitude in the fit for G. CR-166536 B-17 prints the rounded value 1.563.,
+GECON2,-2.9119,1,CR-166537,16,REPORTED,calculate_xv15_inflow_corrections,Ground effect exponent multiplier of the hub height to rotor diameter ratio. CR-166536 B-17 prints the rounded value -2.912.,
+GEWASH,-0.08,s/ft,CR-166536,B-17,REPORTED,calculate_xv15_inflow_corrections,Multiplier on horizontal speed in Fig. A1-2 (A-23). A-9 prints ft/s but the exponent requires inverse speed.,
+SFWASH,54.0,ft/s,CR-166536,B-17,REPORTED,calculate_xv15_inflow_corrections,Body forward-speed threshold for tandem bypass in Fig. A1-2 (A-23).,
+ground_washout_cutoff,0.001,1,CR-166536,A-23,REPORTED,calculate_xv15_inflow_corrections,Ground-effect bypass applies at or below this WASHOUT value.,
+ground_effect_washed_out_speed,30,ft/s,CR-166536,14,REPORTED,calculate_xv15_inflow_corrections,Report states ground effect is completely washed out at and above this forward speed.,
+ground_effect_washed_out_speed_si,9.144,m/s,CR-166536,14,CALCULATED,calculate_xv15_inflow_corrections,Convert 30 ft/s by 0.3048 m/ft.,
+G,,1,CR-166536,14 / A-23,CALCULATED,calculate_xv15_inflow_corrections,Uses hub height and rotor radius or documented washout bypass.,
+WASHOUT,,1,CR-166536,14 / A-23,CALCULATED,calculate_xv15_inflow_corrections,Uses body U and V and GEWASH. Exactly one at zero horizontal speed.,
+X_SS_zero_advance_ratio,0.06,1,CR-166536,14,REPORTED,,Narrative approximation. Table 1-III supplies the GTRS program lookup knots used in Fig. A1-2.,
+X_SS,,1,CR-166536,A-23 / B-20,CALCULATED,calculate_xv15_inflow_corrections,Interpolate Table 1-III using absolute normalized paired-hub forward speed.,
+X_SF,,1,CR-166536,A-23 / B-19,CALCULATED,calculate_xv15_inflow_corrections,Interpolate Table 1-II using absolute normalized paired-hub lateral speed. Leading rotor and zero lateral flow have zero correction.,
+X_SS,0,1,CR-166536,B-20,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-III,0
+X_SS,0,1,CR-166536,B-20,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-III,0.025
+X_SS,0,1,CR-166536,B-20,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-III,0.050
+X_SS,-0.005,1,CR-166536,B-20,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-III,0.075
+X_SS,-0.02,1,CR-166536,B-20,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-III,0.10
+X_SS,-0.05,1,CR-166536,B-20,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-III,0.125
+X_SS,-0.08,1,CR-166536,B-20,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-III,0.150
+X_SS,-0.085,1,CR-166536,B-20,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-III,0.20
+X_SS,-0.085,1,CR-166536,B-20,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-III,0.250
+X_SS,-0.085,1,CR-166536,B-20,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-III,0.30
+X_SF,0,1,CR-166536,B-19,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-II,0
+X_SF,0.16,1,CR-166536,B-19,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-II,0.0455
+X_SF,0.62,1,CR-166536,B-19,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-II,0.091
+X_SF,0.91,1,CR-166536,B-19,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-II,0.136
+X_SF,0.70,1,CR-166536,B-19,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-II,0.182
+X_SF,0.55,1,CR-166536,B-19,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-II,0.227
+X_SF,0.39,1,CR-166536,B-19,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-II,0.273
+X_SF,0.21,1,CR-166536,B-19,REPORTED LOOKUP,calculate_xv15_inflow_corrections,Table 1-II,0.319
+u_bar,,1,CR-166536,A-23,CALCULATED,calculate_xv15_inflow_corrections,Average body-axis longitudinal hub velocity normalized with right rotor tip speed.,
+v_bar,,1,CR-166536,A-23,CALCULATED,calculate_xv15_inflow_corrections,Average body-axis lateral hub velocity normalized with right rotor tip speed.,
+Q3,,1,CR-166536,13 / A-24,CALCULATED,calculate_xv15_induced_inflow,Thrust divided by two times the square of tip loss factor times DN for nonnegative thrust.,
+Q5,,1,CR-166536,13 / A-24,CALCULATED,calculate_xv15_induced_inflow,Wake correction coefficient for the current thrust and advance ratio.,
+inflow_lambda_squared_factor,0.866,1,CR-166536,13 / A-24,REPORTED,calculate_xv15_induced_inflow,Hover correlation factor on the square of total inflow.,
+inflow_wake_coefficient,0.6,1,CR-166536,13 / A-24,REPORTED,calculate_xv15_induced_inflow,Wake correction numerator coefficient.,
+inflow_relaxation_new,0.7,1,CR-166536,A-24,REPORTED,calculate_xv15_induced_inflow,Weight on the new total-inflow iterate.,
+inflow_relaxation_old,0.3,1,CR-166536,A-24,REPORTED,calculate_xv15_induced_inflow,Weight on the previous total-inflow iterate.,
+inflow_iteration_test_limit,20,count,CR-166536,A-24,REPORTED,calculate_xv15_induced_inflow,Printed counter limit for the convergence test. The next iteration triggers the exit branch.,
+inflow_convergence_relative,0.001,1,CR-166536,A-24,REPORTED,calculate_xv15_induced_inflow,Relative convergence coefficient on absolute induced inflow.,
+inflow_convergence_absolute,0.0001,1,CR-166536,A-24,REPORTED,calculate_xv15_induced_inflow,Absolute convergence tolerance in Fig. A1-3.,
+inflow_A24_wake_grouping,,1,CR-166536,A-24,CALCULATED,calculate_xv15_induced_inflow,Figure A1-3 places the Q5 correction in the denominator with a plus on the 8/3 term.,
+lambda_i,,1,CR-166536,13–14 / A-24,CALCULATED,calculate_xv15_induced_inflow,Condition-dependent induced inflow from the inner iteration for independently supplied thrust.,
+lambda,,1,CR-166536,A-20 / A-24,CALCULATED,resolve_xv15_induced_inflow,Total inflow is the sum of axial freestream and induced ratios.,
+W_i,,ft/s,CR-166536,A-11 / A-25,CALCULATED,calculate_xv15_rotor_flow,Induced velocity is induced inflow times corrected rotor tip speed. TMPE evaluates in m/s.,
+coupled_T2_iteration,,lbf,CR-166536,A-24–A-25,UNRESOLVED,calculate_xv15_induced_inflow,Complete coupled rotor thrust loop and maximum thrust table are outside the prescribed-thrust inner calculation.,

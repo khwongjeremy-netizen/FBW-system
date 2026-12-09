@@ -8,7 +8,6 @@ from pathlib import Path
 CONDITION_VECTORS = {'body_velocity_mps': 3, 'body_rates_rad_s': 3, 'mast_angles_deg': 2}
 CONDITION_SCALARS = {'air_density_kg_m3', 'temperature_c', 'height_agl_m', 'altitude_msl_m',
                      'mass_kg', 'flap_deg', 'flaperon_deg'}
-REQUIRED_CONDITION = (*CONDITION_VECTORS, 'air_density_kg_m3', 'temperature_c')
 OPERATING_INPUTS = {
     'lift_slope_per_rad', 'cs0', 'cs1', 'cs2', 'cc1', 'cc2', 'profile_drag_factor',
     'induced_inflow', 'inflow_distribution', 'coning_rad', 'longitudinal_flap_rad',
@@ -20,19 +19,23 @@ OPERATING_INPUTS = {
 FLAPPING_VECTORS = {'flapping_c_matrix': 4, 'flapping_a_matrix': 4, 'flapping_forcing_nm': 2,
                     'flapping_prior_rad': 2}
 FIXED_BLADE_INPUTS = {f'twist_terms_n{power}' for power in range(4)} | {
-    'tip_loss_factor', 'inflow_distribution_coefficients', 'twist_stations',
+    'tip_loss_factor', 'inflow_distribution_coefficients', 'twist_stations', 'twist_active_segments',
     'rotor_center_pitch_rad', 'zero_lift_angle_rad',
+    'blade_lift_a0', 'blade_lift_a1', 'blade_lift_a2',
+    'blade_drag_delta0', 'blade_drag_delta1_per_rad', 'blade_drag_delta2_per_rad2',
+    'cdmax', 'cdalph', 'cdlim', 'cdmach', 'cdfact', 'tw34_rad', 'precone_rad',
+    'blade_flapping_inertia_kg_m2', 'coning_hub_spring_nm_per_rad',
 }
-C1_CONDITION_INPUTS = ('induced_inflow', 'lateral_cyclic_mast_rad', 'longitudinal_cyclic_mast_rad')
-PITCH_TERMS = ('cs0', 'cs1', 'cs2', 'cc1', 'cc2')
+ROTOR_LOAD_FIELDS = {'rpm': 'rpm', 'thrust_n': 'N'}
+REQUIRED_INPUTS = {'source': 'source label', 'condition': 'matching condition', 'rotors': 'per-rotor inputs'}
 
 
 def checked_object(value, label, *, required=(), optional=()):
     if not isinstance(value, dict):
         raise ValueError(f'{label} must be a JSON object')
-    for key in required:
-        if key not in value:
-            raise ValueError(f'Missing {label}.{key}')
+    missing = [f'{key} ({unit})' for key, unit in dict(required).items() if key not in value]
+    if missing:
+        raise ValueError(f'Missing {label} fields: ' + ', '.join(missing))
     for key in value:
         if key not in required and key not in optional:
             raise ValueError(f'Unknown {label}.{key}')
@@ -65,12 +68,12 @@ def load_hy_reference(path):
     """Read one explicit reference point. Units are fixed by the field names."""
     path = Path(path)
     with path.open(encoding='utf-8') as stream:
-        config = checked_object(json.load(stream), 'H/Y input', required=('source', 'condition', 'rotors'))
+        config = checked_object(json.load(stream), 'H/Y input', required=REQUIRED_INPUTS)
     source = config['source']
     if not isinstance(source, str) or not source.strip():
         raise ValueError('H/Y input.source must identify the worksheet, report or calculation')
-    condition = checked_object(config['condition'], 'condition', required=REQUIRED_CONDITION,
-                               optional=CONDITION_SCALARS)
+    condition = checked_object(config['condition'], 'condition',
+                               optional=CONDITION_SCALARS | CONDITION_VECTORS.keys())
     for key, value in condition.items():
         label = f'condition.{key}'
         if key in CONDITION_VECTORS:
@@ -86,9 +89,11 @@ def load_hy_reference(path):
         raise ValueError('rotors must contain left, right or both')
     for side, values in rotors.items():
         label = f'rotors.{side}'
-        checked_object(values, label, required=('rpm', 'thrust_n'), optional=('operating', 'blade_configuration'))
-        checked_number(values['rpm'], f'{label}.rpm', positive=True)
-        checked_number(values['thrust_n'], f'{label}.thrust_n', minimum=0)
+        checked_object(values, label, optional=ROTOR_LOAD_FIELDS.keys() | {'operating', 'blade_configuration'})
+        for key, unit in ROTOR_LOAD_FIELDS.items():
+            if key in values:
+                checked_number(values[key], f'{label}.{key} ({unit})', positive=key == 'rpm',
+                               minimum=0 if key == 'thrust_n' else None)
         operating = checked_object(values.get('operating', {}), f'{label}.operating',
                                    optional=OPERATING_INPUTS | FLAPPING_VECTORS.keys())
         for key, value in operating.items():
@@ -99,12 +104,6 @@ def load_hy_reference(path):
                 checked_number(value, item_label, positive=key in ('lift_slope_per_rad', 'flapping_step_s'),
                                minimum=0 if key in ('profile_drag_factor', 'hub_height_agl_m',
                                                    'flapping_spring_nm_per_rad') else None)
-        if 'h_inflow_c1_per_rotor' in operating:
-            for key in C1_CONDITION_INPUTS:
-                if key not in operating:
-                    raise ValueError(f'Missing {label}.operating.{key} for the C₁R/L reference condition')
-            if 'root_collective_rad' not in operating and not all(key in operating for key in PITCH_TERMS):
-                raise ValueError(f'{label}.operating requires root_collective_rad or all of CS0, CS1, CS2, CC1 and CC2 for C₁R/L')
         blade = checked_object(values.get('blade_configuration', {}), f'{label}.blade_configuration',
                                optional=FIXED_BLADE_INPUTS)
         for key, value in blade.items():
@@ -118,10 +117,14 @@ def load_hy_reference(path):
                                               for outer, inner in zip(stations, stations[1:])):
                     raise ValueError(f'{item_label} must descend from r/R = 1 to the aerodynamic cutout')
                 blade[key] = stations
-            elif key in ('tip_loss_factor', 'rotor_center_pitch_rad', 'zero_lift_angle_rad'):
-                checked_number(value, item_label, positive=key == 'tip_loss_factor')
-            else:
+            elif key == 'twist_active_segments':
+                if type(value) is not int or not 1 <= value <= 10:
+                    raise ValueError(f'{item_label} must be an integer from 1 to 10 (segment count)')
+            elif key.startswith('twist_terms_n') or key == 'inflow_distribution_coefficients':
                 blade[key] = checked_vector(value, item_label, 5 if key == 'inflow_distribution_coefficients' else 4)
+            else:
+                checked_number(value, item_label, positive=key in ('tip_loss_factor', 'blade_flapping_inertia_kg_m2'),
+                               minimum=0 if key in ('cdmax', 'coning_hub_spring_nm_per_rad') else None)
         coefficients = blade.get('inflow_distribution_coefficients')
         if coefficients is not None and not 0 <= coefficients[0] <= coefficients[1]:
             raise ValueError(f'{label}.blade_configuration requires 0 <= MUL0 <= MUH1')

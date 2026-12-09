@@ -2,16 +2,20 @@
 
 import csv
 import math
+from bisect import bisect_left
 from pathlib import Path
 
 
 DATA_PATH = Path(__file__).resolve().parent / 'data(v.2)' / 'xv15_hy_inflow.csv'
 K_COEFFICIENTS = ('MUL0', 'MUH1', 'KMU1', 'KMU2', 'KMUSF')
 with DATA_PATH.open(newline='', encoding='utf-8') as stream:
-    REPORTED = {
-        row['field']: float(row['value'])
-        for row in csv.DictReader(stream) if row['status'] == 'REPORTED'
-    }
+    _ROWS = tuple(csv.DictReader(stream))
+REPORTED = {row['field']: float(row['value']) for row in _ROWS if row['status'] == 'REPORTED'}
+ROTOR_INTERFERENCE_TABLES = {
+    symbol: tuple((float(row['lookup_coordinate']), float(row['value'])) for row in _ROWS
+                  if row['field'] == symbol and row['status'] == 'REPORTED LOOKUP')
+    for symbol in ('X_SS', 'X_SF')
+}
 
 
 def rotor_input_number(value, *, positive=False):
@@ -48,6 +52,24 @@ def calculate_xv15_inflow_distribution(mu, beta_f_rad, *, coefficients=None):
     return value, '' if value is not None else 'Calculated K is nonfinite'
 
 
+def _rotor_interference_factor(symbol, normalized_speed, table_name, page, direction):
+    source = f'CR-166536 p. {page}, Table {table_name}'
+    if normalized_speed is None:
+        return None, f'Paired hub {direction} speed (dimensionless, {source}) is unavailable'
+    coordinate = abs(normalized_speed)
+    table = ROTOR_INTERFERENCE_TABLES[symbol]
+    upper_index = bisect_left(table, (coordinate, -math.inf))
+    if upper_index == len(table):
+        return None, (f'Normalized paired hub {direction} speed {coordinate:.6g} is outside '
+                      f'0–{table[-1][0]:g} (dimensionless, {source})')
+    upper_coordinate, upper_value = table[upper_index]
+    if upper_coordinate == coordinate:
+        return upper_value, ''
+    lower_coordinate, lower_value = table[upper_index - 1]
+    fraction = (coordinate - lower_coordinate) / (upper_coordinate - lower_coordinate)
+    return lower_value + fraction * (upper_value - lower_value), ''
+
+
 def calculate_xv15_inflow_corrections(*, radius_m, hub_height_m, body_u_mps, body_v_mps,
                                      left_hub_body_mps, right_hub_body_mps, right_omega_rad_s):
     """Evaluate the verified branches of Fig. A1-2 for the paired rotor state."""
@@ -57,15 +79,9 @@ def calculate_xv15_inflow_corrections(*, radius_m, hub_height_m, body_u_mps, bod
     if all(rotor_input_number(value) is not None for value in (body_u_mps, body_v_mps)):
         horizontal_speed = math.hypot(body_u_mps, body_v_mps)
         # The washout coefficient multiplies the speed numerically in ft/s.
-        if 'GEWASH' in REPORTED:
-            washout = math.exp(REPORTED['GEWASH'] * (horizontal_speed / 0.3048))
-            washout_reason = ''
-            neutral_ground_effect = washout <= REPORTED['ground_washout_cutoff']
-        elif horizontal_speed == 0:
-            washout = 1.0
-            washout_reason = ''
-        else:
-            washout_reason = 'UNRESOLVED GEWASH coefficient for the current condition'
+        washout = math.exp(REPORTED['GEWASH'] * (horizontal_speed / 0.3048))
+        washout_reason = ''
+        neutral_ground_effect = washout <= REPORTED['ground_washout_cutoff']
         neutral_ground_effect |= body_u_mps >= REPORTED['ground_effect_washed_out_speed'] * 0.3048
 
     average_u = average_v = None
@@ -80,16 +96,15 @@ def calculate_xv15_inflow_corrections(*, radius_m, hub_height_m, body_u_mps, bod
         if all(rotor_input_number(value) is not None for value in (left_v, right_v)):
             average_v = rotor_input_number((left_v + right_v) / denominator)
 
-    side_by_side = 0.0 if average_u is not None and abs(average_u) == REPORTED['X_SS_zero_advance_ratio'] else None
-    sfwash = REPORTED.get('SFWASH')
-    neutral_tandem = (average_v == 0 or (sfwash is not None and rotor_input_number(body_u_mps) is not None
-                                         and body_u_mps >= sfwash * 0.3048))
+    side_by_side, side_by_side_reason = _rotor_interference_factor('X_SS', average_u, '1-III', 'B-20', 'forward')
+    neutral_tandem = (average_v == 0 or (rotor_input_number(body_u_mps) is not None
+                                         and body_u_mps >= REPORTED['SFWASH'] * 0.3048))
     values, reasons = {}, {}
     for side, leading in (('left', average_v is not None and average_v < 0),
                           ('right', average_v is not None and average_v >= 0)):
         height = hub_height_m.get(side) if hub_height_m is not None else None
         ground_effect = None
-        ground_reason = 'Requires measured hub height above ground and rotor radius'
+        ground_reason = 'Requires hub height above ground and rotor radius (m, CR-166536 p. A-23)'
         if neutral_ground_effect:
             ground_effect = 1.0
             ground_reason = ''
@@ -98,14 +113,12 @@ def calculate_xv15_inflow_corrections(*, radius_m, hub_height_m, body_u_mps, bod
             ground_effect = min(1.0, 1 - REPORTED['GECON1'] * math.exp(REPORTED['GECON2'] * height / (2 * radius_m)))
             ground_reason = ''
 
-        tandem = 0.0 if leading or neutral_tandem else None
+        tandem, tandem_reason = (0.0, '') if leading or neutral_tandem else _rotor_interference_factor(
+            'X_SF', average_v, '1-II', 'B-19', 'lateral')
         values[side] = dict(ground_effect_factor=ground_effect, washout=washout,
                             side_by_side_factor=side_by_side, tandem_factor=tandem)
         reasons[side] = dict(ground_effect_factor=ground_reason, washout=washout_reason,
-                             side_by_side_factor='' if side_by_side is not None else
-                             'UNRESOLVED Table 1-III lookup for the current paired hub flow',
-                             tandem_factor='' if tandem is not None else
-                             'UNRESOLVED Table 1-II lookup or SFWASH branch for the current paired hub flow')
+                             side_by_side_factor=side_by_side_reason, tandem_factor=tandem_reason)
     return values, reasons
 
 
@@ -136,18 +149,16 @@ def calculate_xv15_induced_inflow(*, thrust_n, dn_n, mu, lambda_zero, tip_loss_f
     ground_multiplier = 1 - (1 - ground_effect_factor) * washout if use_washout else 1.0
     numerator = q3 * ground_multiplier * (1 + side_by_side_factor + tandem_factor)
 
-    # The isolated-rotor expression on p. 13 puts the Q5 correction in the
-    # denominator, with a minus before (8/3) λ|λ|. Keep the legacy choices for
-    # direct callers. The indexed A-24 diagram renders ambiguous grouping/signs.
-    correction_sign = -1 if report_equation else 1
-    absolute_tolerance = REPORTED['inflow_convergence_absolute'] if report_equation else .0001
+    # Fig. A1-3 prints a plus inside the Q5 term and places the correction in
+    # the Q1 denominator. The isolated-rotor expression on p. 13 uses a minus.
+    absolute_tolerance = REPORTED['inflow_convergence_absolute']
     iteration_limit = int(REPORTED['inflow_iteration_test_limit'])
     for count in range(1, iteration_limit + 2):
         total_squared = total * total
         correction_denominator = rotor_input_number(q3 + 8 * total_squared, positive=True)
         if correction_denominator is None:
             return None, count, 'UNAVAILABLE', 'Fig. A1-3 has a singular or nonfinite wake-correction denominator'
-        correction = q5 * ((q3 + correction_sign * (8 / 3) * total * abs(total)) / correction_denominator)
+        correction = q5 * ((q3 + (8 / 3) * total * abs(total)) / correction_denominator)
         axial_inflow = math.sqrt(REPORTED['inflow_lambda_squared_factor']) * total
         denominator = rotor_input_number(math.hypot(mu, axial_inflow) + correction, positive=True)
         if denominator is None:

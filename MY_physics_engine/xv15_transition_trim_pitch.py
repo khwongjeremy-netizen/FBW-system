@@ -5,7 +5,7 @@ import math
 
 
 MPS_PER_KNOT = 1852 / 3600
-TRIM_PITCH_SOURCE = ('NASA D210-11360-1, Figure 3.6.3, printed p. 248 (PDF page 271) | '
+TRIM_PITCH_SOURCE = ('Additional existing source | NASA D210-11360-1, Figure 3.6.3, printed p. 248 (PDF page 271) | '
                      'HTR XV-15 computed steady-level trim')
 TRIM_PITCH_CONDITIONS = ('Aft CG, standard sea-level conditions, 6154 kg (13,568 lb) gross weight, 40° flaps, '
                          'study cyclic blade-load minimization schedule')

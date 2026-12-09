@@ -29,9 +29,9 @@ LBF_N = LB_KG * 9.80665  # Standard gravity.
 SLUG_FT3_KG_M3 = LBF_N / FT_M**4  # One slug = lbf s²/ft.
 MPS_PER_KNOT = 1852 / 3600
 
-A31_HY_LABEL = 'NASA report GTRS trim reference — not a transition force prediction.'
+A31_HY_LABEL = 'NASA-reported reference'
 A31_HY_CONDITION = (
-    f"{float(TRIM['airspeed_kt']):g} kt | {TRIM['calibrated_airspeed_kt']} kt calibrated | "
+    f"{TRIM['calibrated_airspeed_kt']} kt calibrated | {float(TRIM['airspeed_kt']):g} kt true | "
     f"{float(TRIM['nacelle_deg']):g}° nacelle / "
     f"{float(TRIM['mast_deg']):g}° mast | {float(TRIM['gross_weight_lb']):,.0f} lb | "
     f"{float(TRIM['altitude_ft']):,.0f} ft | {float(TRIM['rpm']):g} rpm | "
@@ -91,10 +91,26 @@ def report_a31_hy_reference(reference=None):
     reference = a31_hy_reference() if reference is None else reference
     print(reference['a31_reference_label'])
     print(reference['a31_reference_source'])
+    print('Fixed GTRS trim benchmark. This display does not calculate H/Y for arbitrary run conditions.')
     print(reference['a31_reference_condition'])
+    density = float(TRIM['density_slug_ft3'])
+    print(f"Air density {density:.6f} slug/ft³ ({density * SLUG_FT3_KG_M3:.6f} kg/m³) | "
+          f"Outside air {TRIM['outside_temp_c']}°C | Pitch {TRIM['pitch_deg']}°")
+    u, v, w = TRIM['body_velocity_fps']
+    print(f'Body velocity | U = {u}, V ≈ 0 ({v} printed), W = {w} ft/s')
+    print(f"Swashplate, both rotors | θ₀ = {COMMON_PRINTED['theta0_deg']}°, "
+          f"B₁ = {COMMON_PRINTED['b1_deg']}°, A₁ = {COMMON_PRINTED['a1_deg']}°")
     print(f"Per rotor in local mast axes — H = {reference['a31_reference_h_lbf']:.2f} lbf "
-          f"({reference['a31_reference_h_n']:.1f} N), Y = {reference['a31_reference_y_lbf']:.2f} lbf "
-          f"({reference['a31_reference_y_n']:.1f} N)")
+          f"({reference['a31_reference_h_n']:.3f} N), Y = {reference['a31_reference_y_lbf']:.2f} lbf "
+          f"({reference['a31_reference_y_n']:.3f} N)")
+    for side, rotor in TRIM_ROTORS.items():
+        thrust = float(rotor['thrust_lbf'])
+        induced = float(rotor['induced_velocity_fps'])
+        print(f"{side.title()} rotor | T = {thrust:.2f} lbf ({thrust * LBF_N:.3f} N) | "
+              f"Induced velocity {induced:.4f} ft/s ({induced * FT_M:.6f} m/s)")
+    print(f"Both rotors | μ = {COMMON_PRINTED['advance_ratio']} | Inflow ratio {COMMON_PRINTED['total_inflow_ratio']} | "
+          f"CT = {COMMON_PRINTED['ct']} | Blade CD = {COMMON_PRINTED['cd']} | Coning {COMMON_PRINTED['coning_deg']}° | "
+          f"Longitudinal flapping A₁ = {COMMON_PRINTED['longitudinal_flap_deg']}°")
     if reference['a31_reference_match_status']:
         reason = reference['a31_reference_match_reason']
         print(reference['a31_reference_match_status'] + (f' — {reason}' if reason else ''))
@@ -113,10 +129,16 @@ def evaluate_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in
     radius_source = 'rotor.xml'
     if use_report_geometry:
         with TRIM_DATA_PATH.with_name('xv15_hy_blade.csv').open(encoding='utf-8', newline='') as stream:
-            radius = next(row for row in csv.DictReader(stream)
-                          if row['scope'] == 'geometry' and row['field'] == 'rotor_radius')
-        radius_source = f"calculated from {radius['report']}, pp. {radius['printed_page']}"
-        aircraft = SimpleNamespace(rotor_diameter_ft=2 * float(radius['calculated_si_value']) / FT_M)
+            geometry = {row['field']: row for row in csv.DictReader(stream) if row['scope'] == 'geometry'}
+        radius = geometry['rotor_radius']
+        radius_source = f"{radius['report']} p. {radius['printed_page']}"
+        aircraft = SimpleNamespace(
+            rotor_diameter_ft=2 * float(radius['reported_value']),
+            rotor_blades_per_hub=float(geometry['blade_count']['reported_value']),
+            blade_chord_ft=float(geometry['blade_chord']['reported_value']) / 12,
+            rotor_delta3_deg=float(geometry['pitch_flap_coupling']['reported_value']),
+            rotor_precone_deg=float(geometry['precone_rad']['reported_value']),
+        )
 
     def point(side):
         reference = TRIM_ROTORS[side]
@@ -207,17 +229,13 @@ def report_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_p
                                          lateral_mast_tilt_deg, lateral_mast_tilt_source, blade_inputs=blade_inputs,
                                          use_report_geometry=use_report_geometry)
     print(f'XV-15 TRIM BENCHMARK — {TRIM_SOURCE}')
-    print(A31_HY_LABEL)
-    print(A31_HY_CONDITION)
-    print(f"Density {result['density_kg_m3']:.6f} kg/m³ from {TRIM['density_slug_ft3']} slug/ft³. "
-          f"Speed of sound uses the printed outside air temperature of {TRIM['outside_temp_c']}°C.")
+    report_a31_hy_reference()
     radius = '' if result['radius_m'] is None else f"{result['radius_m']:.6g} m"
     cant = 'UNRESOLVED' if lateral_mast_tilt_deg is None else f'{lateral_mast_tilt_deg:g}°'
     print(f"Rotor radius {radius or 'UNRESOLVED'} ({result['radius_source']}) | Lateral mast cant {cant}")
     print(f"The ambient temperature column prints {TRIM['ambient_temp_printed_deg_r']} with a DEG-R label. "
           'The temperature scale is unresolved.')
-    print('H/Y references use each rotor’s local mast axes. Thrust, power, and coefficients are per rotor.')
-    print(f"{'Rotor':<6} {'Quantity':<27} {'Printed':>11} {'TMPE':>13} {'Delta':>13}  Method")
+    print(f"{'Rotor':<6} {'Quantity':<27} {'NASA-reported reference':>23} {'TMPE':>13} {'Delta':>13}  Method")
     for row in result['rows']:
         printed = row['printed'] or ''
         calculated = '' if row['calculated'] is None else format(row['calculated'], '.8g')
@@ -227,5 +245,5 @@ def report_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_p
             method += ' (UNRESOLVED)'
             if row['reason']:
                 method += ' | ' + row['reason']
-        print(f"{row['side']:<6} {row['quantity']:<27} {printed:>11} {calculated:>13} {delta:>13}  {method}")
+        print(f"{row['side']:<6} {row['quantity']:<27} {printed:>23} {calculated:>13} {delta:>13}  {method}")
     print('SOFTWARE COMPARISON — UNVALIDATED: GTRS trim values are reference/benchmark diagnostics; no flight validation is claimed.')

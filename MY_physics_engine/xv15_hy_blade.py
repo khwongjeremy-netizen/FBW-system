@@ -2,33 +2,47 @@
 
 import cmath
 import csv
+import json
 import math
 from functools import lru_cache
 from pathlib import Path
 
 
 _DATA_PATH = Path(__file__).with_name('data(v.2)') / 'xv15_hy_blade.csv'
+_BLADE_STATE_FIELDS = (
+    'blade_lift_a0', 'blade_lift_a1', 'blade_lift_a2',
+    'blade_drag_delta0', 'blade_drag_delta1_per_rad', 'blade_drag_delta2_per_rad2',
+    'cdmax', 'cdalph', 'cdlim', 'cdmach', 'cdfact', 'tip_loss_factor', 'tw34_rad',
+    'rotor_center_pitch_rad', 'zero_lift_angle_rad', 'blade_flapping_inertia_kg_m2',
+    'coning_hub_spring_nm_per_rad', 'flapping_spring_nm_per_rad', 'precone_rad',
+)
 
 
 @lru_cache(maxsize=1)
 def _reported_blade_rows():
-    state_fields = (
-        'blade_drag_delta0', 'blade_drag_delta1_per_rad', 'blade_drag_delta2_per_rad2',
-        'cdalph', 'cdlim', 'cdmach', 'cdfact', 'tip_loss_factor', 'tw34_rad',
-    )
     with _DATA_PATH.open(encoding='utf-8', newline='') as file:
-        return tuple(row for row in csv.DictReader(file)
-                     if row['field'] in state_fields and row['data_status'] == 'reported')
+        return {row['field']: row for row in csv.DictReader(file) if row['data_status'] == 'reported'}
+
+
+def xv15_hy_geometric_twist_stations():
+    """Return all B-16 geometric stations as immutable (r/R, pitch_rad) pairs."""
+    row = _reported_blade_rows()['twist_stations']
+    return tuple(tuple(pair) for pair in json.loads(row['calculated_si_value']))
 
 
 def xv15_hy_blade_inputs():
     """Return report-backed blade state keyword arguments and field provenance."""
     values = {}
     sources = []
-    for row in _reported_blade_rows():
-        field = row['field']
+    rows = _reported_blade_rows()
+    for field in _BLADE_STATE_FIELDS:
+        row = rows[field]
         values[field] = float(row['calculated_si_value'] or row['reported_value'])
-        sources.append((field, f"{row['report']} p. {row['printed_page']} ({row['report_symbol']})"))
+        source = f"{row['report']} p. {row['printed_page']} ({row['report_symbol']})"
+        if field == 'blade_lift_a2':
+            values[field] = abs(values[field])
+            source += ' | magnitude for subtraction in the A-20 polynomial'
+        sources.append((field, source))
     return values, tuple(sources)
 
 
