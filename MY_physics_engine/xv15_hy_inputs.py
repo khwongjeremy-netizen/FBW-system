@@ -65,7 +65,7 @@ def checked_vector(value, label, size, **bounds):
 
 
 def load_hy_reference(path):
-    """Read one explicit reference point. Units are fixed by the field names."""
+    """Read one reference point using the schema in docs/TMPE_TRANSITION.md."""
     path = Path(path)
     with path.open(encoding='utf-8') as stream:
         config = checked_object(json.load(stream), 'H/Y input', required=REQUIRED_INPUTS)
@@ -74,6 +74,8 @@ def load_hy_reference(path):
         raise ValueError('H/Y input.source must identify the worksheet, report or calculation')
     condition = checked_object(config['condition'], 'condition',
                                optional=CONDITION_SCALARS | CONDITION_VECTORS.keys())
+    if not condition:
+        raise ValueError('condition must contain at least one applicability check for the supplied rotor inputs')
     for key, value in condition.items():
         label = f'condition.{key}'
         if key in CONDITION_VECTORS:

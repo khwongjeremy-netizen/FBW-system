@@ -58,35 +58,29 @@ TMPE both use `i_N = 0°` for forward nacelles and `i_N = 90°` for up nacelles.
 The rotor equations separately use mast angle `β_m = 90° − i_N`. This
 feasibility study used the Boeing hingeless-rotor configuration. [Study record](https://ntrs.nasa.gov/citations/19800009766) · [Steady-level transition §3.6.1.1](https://ntrs.nasa.gov/api/citations/19800009766/downloads/19800009766.pdf#page=270) · [Figure 3.6.3, printed p. 248](https://ntrs.nasa.gov/api/citations/19800009766/downloads/19800009766.pdf#page=271) · [Nacelle convention §3.2.2, printed p. 164](https://ntrs.nasa.gov/api/citations/19800009766/downloads/19800009766.pdf#page=187)
 
-NASA TRIM ESTIMATE uses the current wind-subtracted aircraft speed in knots
-and the common left/right nacelle angle without a configuration correction.
-Asymmetric nacelles and backward air-relative motion are outside the lookup.
-TMPE also treats the estimate as inapplicable when the magnitude of vertical
-air-relative speed exceeds horizontal air-relative speed. This software-test
-applicability check leaves pitch and AoA unavailable for vertically dominated
-motion. The requested speed and nacelle angle remain visible in the audit.
-The wide audit keeps the requested chart inputs and the exact reason for an
-unavailable result. A returned value is labeled **APPROXIMATE STEADY-TRIM
-ESTIMATE — NOT DYNAMIC PITCH**. The source conditions describe the study, and
-the estimate is illustrative when applied to a different loading, atmosphere,
-flap setting, or nonsteady motion. The separate TR-1195-1 A-31 trim printout
-remains one cross-check at its stated operating point.
+NASA TRIM ESTIMATE checks the initial Phase 2 air-relative motion and common
+left/right nacelle angle. Vertically dominated motion leaves pitch and wing
+AoA unavailable. The lookup also excludes backward motion, lateral or vertical
+air-relative speeds exceeding the 10⁻⁶ m/s software tolerance, and nonzero
+roll or body rates. The audit records the reason for rejection and leaves trim
+lookup inputs blank. The valid input speed comes from ground velocity minus
+wind in a forward, level state. TMPE evaluates one initial steady trim point
+and can reuse it while the chart inputs and motion gates still match. This
+pitch and its dependent loads are unvalidated diagnostics. The separate
+TR-1195-1 A-31 trim printout remains a reference for its stated operating point.
 
-The [digitized points](../MY_physics_engine/xv15_transition_trim_pitch.py)
-come from the plotted marker centers on the NASA PDF scan. Grid lines on the
-airspeed and pitch axes establish the pixel-to-unit scales. Readings are
-rounded to 1 kt and 0.5°, with estimated chart-reading uncertainty of
-±1.5 kt and ±0.5°. TMPE interpolates
-linearly between points on a single curve. For an intermediate nacelle
-angle it interpolates between the two adjacent curves only where both
-cover the requested speed. The reported reading error describes scan
-precision. Configuration differences and interpolation add separate
-uncertainty.
+The chart readings use plotted marker centers. The digitized airspeed spans
+are 100–200, 87–200, 87–180, 68–160, 43–140, 0–120 and 0–101 kt at nacelle
+angles of 0°, 15°, 30°, 45°, 60°, 75° and 90°, respectively. TMPE interpolates
+between markers on an individual curve and between adjacent curves only in
+their shared airspeed span. Readings are rounded to 1 kt and 0.5°. Estimated
+chart-reading uncertainty is ±1.5 kt and ±0.5°, with additional uncertainty
+from interpolation and configuration differences. [Digitized chart readings](../MY_physics_engine/xv15_transition_trim_pitch.py)
 
 For measured comparison, use USER mode with `--transition-pitch-deg` for an
 individual measured point aligned with its airspeed, wind, roll, and nacelle
 angles. Comparing a full maneuver requires a time-aligned attitude history
-and a history input to replace the current per-step pitch selection. Use the
+and a way to supply it to TMPE. Use the
 same nose-up-positive convention and record sensor, aircraft, and scenario
 provenance with the history.
 
@@ -222,7 +216,7 @@ With bundled inputs, strict Phase 2 advances no axes. The procedural conversion 
 
 ## Blocker evidence by subsystem
 
-The first blocker gives the earliest missing prerequisite for the requested run. With an accepted initial state, leaving pitch unspecified blocks body airflow first. The strict example supplies pitch and instead reports missing left mast-axis `T` first. The wide audit and organized blocker report retain the other missing prerequisites, including those whose downstream equations could not be evaluated.
+The first blocker gives the earliest missing prerequisite for the requested run. With an accepted initial state, leaving pitch unspecified blocks body airflow first. The strict example supplies pitch and reports missing left mast-axis `T` first. The reports identify calculations stopped by the start or pitch gate as dependent on that gate. Once airflow is available, the audit records the missing operating inputs for the H/Y equations.
 
 | Subsystem | Missing or limited input | Evidence or replacement |
 | --- | --- | --- |

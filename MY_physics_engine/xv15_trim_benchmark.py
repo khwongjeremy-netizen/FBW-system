@@ -54,6 +54,8 @@ def _a31_condition_match(row, ground_elevation_m):
         ('Flaperon', row.get('flaperon_deg'), 'flaperon_deg', 1, '°'),
         ('Angle of attack', row.get('fuselage_alpha_deg'), 'alpha_deg', 1, '°'),
     ]
+    if 'gamma_deg' in row:
+        checks.append(('Flight path angle', row['gamma_deg'], 'flight_path_deg', 1, '°'))
     for side in ('left', 'right'):
         checks.extend((
             (f'{side.title()} nacelle', row.get(f'{side}_nacelle_deg'), 'nacelle_deg', 1, '°'),
@@ -63,8 +65,8 @@ def _a31_condition_match(row, ground_elevation_m):
     differences = []
     for label, actual, key, factor, unit in checks:
         expected = float(TRIM[key])
-        # The printout rounds alpha to three decimal places.
-        tolerance = .0005 if key == 'alpha_deg' else 1e-12
+        # The flight-path and angle-of-attack rows print three decimal places.
+        tolerance = .0005 if key in ('alpha_deg', 'flight_path_deg') else 1e-12
         if not finite(actual):
             differences.append(f'{label} unavailable')
         elif not math.isclose(actual, expected * factor, rel_tol=1e-12, abs_tol=tolerance):
@@ -91,7 +93,7 @@ def report_a31_hy_reference(reference=None):
     reference = a31_hy_reference() if reference is None else reference
     print(reference['a31_reference_label'])
     print(reference['a31_reference_source'])
-    print('Fixed GTRS trim benchmark. This display does not calculate H/Y for arbitrary run conditions.')
+    print('Fixed GTRS trim benchmark for the printed operating condition.')
     print(reference['a31_reference_condition'])
     density = float(TRIM['density_slug_ft3'])
     print(f"Air density {density:.6f} slug/ft³ ({density * SLUG_FT3_KG_M3:.6f} kg/m³) | "
@@ -100,7 +102,7 @@ def report_a31_hy_reference(reference=None):
     print(f'Body velocity | U = {u}, V ≈ 0 ({v} printed), W = {w} ft/s')
     print(f"Swashplate, both rotors | θ₀ = {COMMON_PRINTED['theta0_deg']}°, "
           f"B₁ = {COMMON_PRINTED['b1_deg']}°, A₁ = {COMMON_PRINTED['a1_deg']}°")
-    print(f"Per rotor in local mast axes — H = {reference['a31_reference_h_lbf']:.2f} lbf "
+    print(f"Per rotor in local mast axes | NASA-REPORTED REFERENCE — H = {reference['a31_reference_h_lbf']:.2f} lbf "
           f"({reference['a31_reference_h_n']:.3f} N), Y = {reference['a31_reference_y_lbf']:.2f} lbf "
           f"({reference['a31_reference_y_n']:.3f} N)")
     for side, rotor in TRIM_ROTORS.items():

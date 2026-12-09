@@ -1417,10 +1417,12 @@ BODY_VELOCITY_SKIP_REASON = 'body-axis air-relative velocity calculation disable
 BODY_VELOCITY_REFERENCE = 'NASA CR-166536 p. 11, pp. A-5–A-7 and A-189–A-198'
 PITCH_MODES = {'user': 'USER', 'nasa-trim': 'NASA TRIM ESTIMATE', 'fixed-test': 'FIXED TEST VALUE', 'off': 'OFF'}
 NASA_TRIM_PITCH_STATUS = 'APPROXIMATE STEADY-TRIM ESTIMATE — NOT DYNAMIC PITCH'
+NASA_TRIM_PITCH_UNAVAILABLE = 'UNAVAILABLE / INAPPLICABLE'
+NASA_TRIM_VERTICAL_REASON = 'Steady-level trim is inapplicable to vertically dominated air-relative motion.'
 FIXED_TEST_PITCH_STATUS = 'FIXED TEST VALUE / SOFTWARE ASSUMPTION'
 PHASE2_MISSING_PITCH = 'Phase 2 pitch attitude (--transition-pitch-deg)'
 PHASE2_PITCH_FIELDS = ('pitch_mode', 'pitch_mode_source', 'pitch_attitude_deg', 'pitch_attitude_status',
-                       'pitch_attitude_source', 'pitch_attitude_reason')
+                       'pitch_attitude_source', 'pitch_attitude_reason', 'phase2_load_attitude_basis')
 HUB_XML_INSPECTED = (
     'geometry.xml: notebooklm_geometry_recovery/item[@name=hub_{left,right}_{fs,bl,wl}_in] '
     '(unverified conversion tilt-axis datum), candidate_cg_{fs,bl,wl}_in (unverified), '
@@ -1590,46 +1592,74 @@ def select_transition_pitch(mode, user_value, fixed_test_value):
     return mode, user_value if mode == 'user' else fixed_test_value
 
 
-def phase2_pitch_audit(state, environment, mode, constant_pitch, *, explicit=True, preflight=False):
+def phase2_trim_airflow(state, environment):
+    _, air = transition_relative_velocity(state, environment)
+    if any(rotor_input_number(value) is None for value in air):
+        return None, 'Steady-level trim requires finite air-relative velocity from ground velocity and wind.'
+    forward, right, down = air
+    if abs(down) > math.hypot(forward, right):
+        return air, NASA_TRIM_VERTICAL_REASON
+    if abs(down) > FLOW_EPS_MPS:
+        return air, 'Steady-level trim requires level air-relative motion.'
+    if forward < -FLOW_EPS_MPS:
+        return air, 'Backward air-relative motion is outside the NASA steady forward-flight chart.'
+    if abs(right) > FLOW_EPS_MPS:
+        return air, 'Steady-level trim requires air-relative motion aligned with aircraft heading.'
+    if (state.roll_attitude_deg or 0) != 0 or any(rate != 0 for rate in state.body_rates_rad_s):
+        return air, 'TMPE steady-trim lookup requires level roll and zero body rates.'
+    return air, ''
+
+
+def phase2_pitch_audit(state, environment, mode, constant_pitch, *, explicit=True, preflight_reason='', trim_start=None):
     if mode == 'user':
         return dict(pitch_attitude_deg=constant_pitch, pitch_attitude_status='USER-PRESCRIBED',
-                    pitch_attitude_source='Phase 2 user pitch input (--transition-pitch-deg)', pitch_attitude_reason='')
+                    pitch_attitude_source='Phase 2 user pitch input (--transition-pitch-deg)', pitch_attitude_reason='',
+                    phase2_load_attitude_basis='ILLUSTRATIVE / UNVALIDATED — user-prescribed pitch assumed constant')
     if mode == 'fixed-test':
         return dict(pitch_attitude_deg=constant_pitch, pitch_attitude_status=FIXED_TEST_PITCH_STATUS,
                     pitch_attitude_source='Phase 2 constant test input (--transition-fixed-test-pitch-deg)',
-                    pitch_attitude_reason='')
+                    pitch_attitude_reason='',
+                    phase2_load_attitude_basis='ILLUSTRATIVE / UNVALIDATED — fixed software-test pitch')
     if mode == 'off':
         return dict(pitch_attitude_deg=None, pitch_attitude_status='UNAVAILABLE', pitch_attitude_source='Pitch mode OFF',
                     pitch_attitude_reason=('Phase 2 pitch mode OFF leaves pitch unavailable' if explicit else
                                            PHASE2_MISSING_PITCH))
 
-    row = dict(pitch_attitude_deg=None, pitch_attitude_status='UNAVAILABLE',
+    row = dict(pitch_attitude_deg=None, pitch_attitude_status=NASA_TRIM_PITCH_UNAVAILABLE,
                pitch_attitude_source=XV15_TRIM_PITCH['TRIM_PITCH_SOURCE'],
                pitch_trim_conditions=XV15_TRIM_PITCH['TRIM_PITCH_CONDITIONS'],
                pitch_trim_uncertainty=XV15_TRIM_PITCH['TRIM_PITCH_UNCERTAINTY'],
-               pitch_trim_airspeed_kt=None, pitch_trim_nacelle_deg=None)
-    if preflight:
-        row['pitch_attitude_reason'] = 'Phase 2 start rejected before NASA trim lookup'
+               pitch_trim_airspeed_kt=None, pitch_trim_nacelle_deg=None, pitch_trim_rejected_speed_kt=None)
+    if preflight_reason and preflight_reason != NASA_TRIM_VERTICAL_REASON:
+        row['pitch_attitude_reason'] = 'Phase 2 start rejected before NASA trim lookup.'
         return row
-    _, air = transition_relative_velocity(state, environment)
-    speed = None if None in air else rotor_input_number(math.hypot(*air) / XV15_TRIM_PITCH['MPS_PER_KNOT'])
+    air, reason = phase2_trim_airflow(state, environment)
+    if reason:
+        if air is not None:
+            row['pitch_trim_rejected_speed_kt'] = rotor_input_number(math.hypot(*air) / XV15_TRIM_PITCH['MPS_PER_KNOT'])
+        row['pitch_attitude_reason'] = reason
+        return row
+    speed = max(0.0, air[0]) / XV15_TRIM_PITCH['MPS_PER_KNOT']
     left, right = state.left_nacelle_angle_deg, state.right_nacelle_angle_deg
     nacelle = left if left == right else None
-    row.update(pitch_trim_airspeed_kt=speed, pitch_trim_nacelle_deg=nacelle)
-    if speed is None:
-        pitch, reason = None, 'NASA trim estimate requires finite aircraft airspeed from ground velocity and wind'
-    elif abs(air[2]) > math.hypot(*air[:2]):
-        pitch, reason = None, ('The steady-level trim estimate is inapplicable to vertically dominated air-relative motion. '
-                               'The TMPE software-test check rejects vertical speed above horizontal speed.')
-    elif air[0] < -FLOW_EPS_MPS:
-        pitch, reason = None, 'Backward air-relative motion is outside the NASA steady forward-flight chart'
-    elif nacelle is None:
-        pitch, reason = None, 'NASA trim estimate requires a common left/right nacelle angle'
+    if nacelle is None:
+        pitch, reason = None, 'NASA trim estimate requires a common left/right nacelle angle.'
+    elif trim_start is not None:
+        if (speed, nacelle) == (trim_start['pitch_trim_airspeed_kt'], trim_start['pitch_trim_nacelle_deg']):
+            return trim_start.copy()
+        if trim_start['pitch_attitude_deg'] is None:
+            pitch, reason = None, trim_start['pitch_attitude_reason']
+        else:
+            pitch, reason = None, 'The initial steady-trim point changed. Prescribe pitch for changing flight conditions.'
     else:
-        pitch, reason = XV15_TRIM_PITCH['estimate_trim_pitch'](speed, nacelle)
+        reason = XV15_TRIM_PITCH['trim_pitch_coverage_reason'](speed, nacelle)
+        pitch = None
+        if not reason:
+            pitch, reason = XV15_TRIM_PITCH['estimate_trim_pitch'](speed, nacelle)
     row.update(pitch_attitude_deg=pitch, pitch_attitude_reason=reason)
     if pitch is not None:
-        row['pitch_attitude_status'] = NASA_TRIM_PITCH_STATUS
+        row.update(pitch_attitude_status=NASA_TRIM_PITCH_STATUS, pitch_trim_airspeed_kt=speed, pitch_trim_nacelle_deg=nacelle,
+                   phase2_load_attitude_basis='UNVALIDATED — approximate steady-trim pitch at the initial condition')
     return row
 
 
@@ -3094,14 +3124,15 @@ class XV15WingPylonPolar:
     source = 'NASA CR-166536 Appendix B'
     status = 'NASA REPORT DATA / FREESTREAM ESTIMATE'
     user_source = None
+    lookup_filename = 'xv15_wing_pylon_{}_lookup.csv'
     wing_alpha_source = 'NASA CR-166536 p. 25 and Appendix A pp. A-49–A-55, A-70'
     induction_source = 'NASA CR-166536 Appendix B p. B-33'
     # GTRS area documented in NASA TM-4448, Appendix A, citing CR-166536.
     reference_area_m2 = 181.0 * 0.09290304
 
-    @staticmethod
-    def read_tables(coefficient, flap_pair=None):
-        path = DATA_DIR / f'xv15_wing_pylon_{coefficient}_lookup.csv'
+    @classmethod
+    def read_tables(cls, coefficient, flap_pair=None):
+        path = DATA_DIR / cls.lookup_filename.format(coefficient)
         value_column = f'{coefficient}_wp'
         required_columns = ('alpha_w_deg', 'beta_m_deg', 'flap_deg', 'flaperon_deg',
                             'mach_min', 'mach_max', value_column, 'source_document',
@@ -3146,7 +3177,7 @@ class XV15WingPylonPolar:
         tables = {}
         errors = {}
         for name in ('cl', 'cd'):
-            filename = f'xv15_wing_pylon_{name}_lookup.csv'
+            filename = cls.lookup_filename.format(name)
             try:
                 tables[name] = cls.read_tables(name, flap_pair)
                 flap, flaperon = flap_pair
@@ -3246,7 +3277,7 @@ class XV15WingPylonPolar:
             entries = samples[alpha]
             if len(entries) == 1:
                 value, sources = next(iter(entries.items()))
-                return value, sources, False
+                return value, sources, (alpha,)
             return None
         if not 0 < index < len(angles):
             return None
@@ -3260,10 +3291,12 @@ class XV15WingPylonPolar:
             return None
         fraction = (alpha - lower) / (upper - lower)
         sources = {source for source in first_sources | last_sources if source[2] in common_bands}
-        return first + fraction * (last - first), sources, True
+        return first + fraction * (last - first), sources, (lower, upper)
 
     def evaluate(self, alpha, beta, mach, *, allow_partial=False, trace=None):
         """Evaluate the report tables, optionally recording each coefficient's provenance."""
+        if trace is not None:
+            trace['wing_pylon_lookup_query'] = 'QUERIED'
         flap, flaperon = self.flap_pair
         if not 0 <= beta <= 90:
             return None, f'Requested mast angle {beta:g}° is outside report coverage [0, 90] deg'
@@ -3338,11 +3371,17 @@ class XV15WingPylonPolar:
                 reason = reasons.get(name, '')
                 if rejected and not reason:
                     reason = f'The paired NASA lookup also requires {next(iter(reasons))}.'
-                interpolation = '' if reason else axes(any(sample[2] for sample in samples))
+                interpolation = '' if reason else axes(any(len(sample[2]) == 2 for sample in samples))
+                rows = [] if reason else [
+                    f"{mast:g}° mast, AoA " + ' and '.join(f'{angle:g}°' for angle in sample[2])
+                    for mast, sample in zip(masts, samples)
+                ]
                 prefix = f'{name.lower()}_lookup_'
                 trace.update({prefix + key: value for key, value in (
                     ('kind', 'unavailable' if reason else 'interpolated' if interpolation else 'exact'),
+                    ('csv', self.lookup_filename.format(name.lower())),
                     ('source', ', '.join(table_pages(mast_sources))),
+                    ('rows', ' | '.join(rows)),
                     ('mach_band', ' | '.join(bands)),
                     ('interpolation', interpolation),
                     ('reason', reason),
@@ -3356,7 +3395,7 @@ class XV15WingPylonPolar:
             coefficients.append(value)
             pages = table_pages(sample[1] for sample in samples)
             sources.append(f'{name} ' + ', '.join(pages))
-            aoa_interpolated |= any(sample[2] for sample in samples)
+            aoa_interpolated |= any(len(sample[2]) == 2 for sample in samples)
         if rejected:
             return None, '; '.join(reasons.values()) if allow_partial else next(iter(reasons.values()))
         interpolation = axes(aoa_interpolated)
@@ -3417,6 +3456,7 @@ def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=No
                    rotor_flow_correction_deg=None, rotor_flow_correction_rad=None,
                    rotor_flow_correction_status='UNAVAILABLE',
                    wing_alpha_source=polar.wing_alpha_source, wing_alpha_missing_inputs='',
+                   wing_pylon_lookup_query='NOT QUERIED',
                    wing_pylon_lookup_status='UNAVAILABLE / WING AOA REQUIRED')
     invalid_flow_inputs = []
     for label, value, minimum in (
@@ -3695,15 +3735,31 @@ def transition_hy_first_blocker(row):
 
 
 def transition_blocker_audit(row, *, start_blocker=''):
-    """List independent missing inputs even when the evaluator stops at the first one."""
+    """Report the upstream gate before attributing downstream gaps to missing inputs."""
     def available(key, status_key):
         status = row.get(status_key, '')
         return rotor_input_number(row.get(key)) is not None and status not in ('UNAVAILABLE', 'UNRESOLVED')
 
     pitch = (row.get('pitch_attitude_reason') or PHASE2_MISSING_PITCH) if row.get('pitch_attitude_deg') is None else ''
     flow_disabled = row.get('body_velocity_reason') == BODY_VELOCITY_SKIP_REASON
-    rotor_loads = [f'{side} mast-axis {axis}' for side in ('left', 'right') for axis in 'THY'
-                   if row.get(f'{side}_rotor_{axis.lower()}_n') is None]
+    if start_blocker or flow_disabled or pitch:
+        row.update({f'blocker_{group}': '' for group, _ in PHASE2_BLOCKER_GROUPS})
+        if start_blocker:
+            group, reason = 'initial_state', start_blocker
+        elif flow_disabled:
+            group, reason = 'hub_airflow', BODY_VELOCITY_SKIP_REASON
+        else:
+            group, reason = 'attitude', pitch
+        row[f'blocker_{group}'] = reason
+        row['pitch_enabled_quantities'] = ''
+        downstream = 'full body and hub airflow, μ, λ₀, ξ, induced inflow, H/Y'
+        if row.get('aero_selected_model') != 'constants':
+            downstream += ', AoA and CL/CD lookup'
+        row['phase2_blocked_calculations'] = downstream
+        return reason
+    missing_thrust = [f'{side} mast-axis T' for side in ('left', 'right') if row.get(f'{side}_rotor_t_n') is None]
+    missing_hy = [f'{side} mast-axis {axis}' for side in ('left', 'right') for axis in 'HY'
+                  if row.get(f'{side}_rotor_{axis.lower()}_n') is None]
     flow_inputs = [label for key, label in (
         ('wind_speed_mps', 'Wind speed'), ('wind_from_deg', 'Wind FROM bearing'),
         ('left_beta_m_deg', 'Left mast angle'), ('right_beta_m_deg', 'Right mast angle'),
@@ -3711,35 +3767,23 @@ def transition_blocker_audit(row, *, start_blocker=''):
     ) if row.get(key) is None]
     enabled, hub, induced, in_plane = [], [], [], []
     scenario_hub_flow = 'rotor_input_body_u_mps' not in row
-    if not pitch:
-        body_axes = ', '.join(axis.upper() for axis in 'uvw' if row.get(f'body_{axis}_mps') is not None)
-        if body_axes:
-            enabled.append('CG body air-relative ' + body_axes)
-        if row.get('fuselage_alpha_rad') is not None:
-            enabled.append('fuselage angle of attack')
-    if flow_disabled:
-        hub.append(BODY_VELOCITY_SKIP_REASON)
-        induced.append(BODY_VELOCITY_SKIP_REASON)
-        in_plane.append(BODY_VELOCITY_SKIP_REASON)
-    elif start_blocker:
-        hub.append('Phase 2 start was rejected before external hub airflow evaluation.')
-        induced.append('Phase 2 start was rejected before induced-inflow evaluation.')
-        in_plane.append('Phase 2 start was rejected before H/Y evaluation.')
-    else:
-        if flow_inputs:
-            hub.append('Missing external-flow inputs: ' + ', '.join(flow_inputs))
-        if row.get('body_velocity_reason'):
-            hub.append(row['body_velocity_reason'])
-        if row.get('body_rate_geometry_blocker'):
-            hub.append(row['body_rate_geometry_blocker'])
-        missing_rates = ', '.join(axis for axis in 'pqr' if row.get(f'body_{axis}_rad_s') is None)
-        if missing_rates:
-            hub.append('Missing body rates ' + missing_rates)
-        if row.get('lateral_mast_tilt_deg') is None:
-            hub.append('Missing lateral mast tilt φₘ')
+    body_axes = ', '.join(axis.upper() for axis in 'uvw' if row.get(f'body_{axis}_mps') is not None)
+    if body_axes:
+        enabled.append('CG body air-relative ' + body_axes)
+    if row.get('fuselage_alpha_rad') is not None:
+        enabled.append('fuselage angle of attack')
+    if flow_inputs:
+        hub.append('Missing external-flow inputs: ' + ', '.join(flow_inputs))
+    if row.get('body_velocity_reason'):
+        hub.append(row['body_velocity_reason'])
+    if row.get('body_rate_geometry_blocker'):
+        hub.append(row['body_rate_geometry_blocker'])
+    missing_rates = ', '.join(axis for axis in 'pqr' if row.get(f'body_{axis}_rad_s') is None)
+    if missing_rates:
+        hub.append('Missing body rates ' + missing_rates)
+    if row.get('lateral_mast_tilt_deg') is None:
+        hub.append('Missing lateral mast tilt φₘ')
     for side in ('left', 'right'):
-        if flow_disabled or start_blocker:
-            continue
         missing_axes = ', '.join(axis.upper() for axis in 'uvw'
                                  if not available(f'{side}_hub_{axis}_mast_mps', f'{side}_hub_velocity_status'))
         if missing_axes:
@@ -3747,7 +3791,7 @@ def transition_blocker_audit(row, *, start_blocker=''):
             if not detail or detail != row.get('body_rate_geometry_blocker'):
                 hub.append(f'{side.title()} mast-axis hub {missing_axes} (m/s) — '
                            + (detail or 'Requires complete body and mast inputs'))
-        elif not pitch and scenario_hub_flow:
+        elif scenario_hub_flow:
             enabled.append(f'{side} mast-axis hub U, V, W')
         for key, label, base in (
             (f'mu_{side}', 'μ', 'advance_ratio'),
@@ -3758,7 +3802,7 @@ def transition_blocker_audit(row, *, start_blocker=''):
                 detail = row.get(f'{side}_{base}_reason')
                 if detail:
                     hub.append(f'{side.title()} {label} — {detail}')
-            elif not pitch and scenario_hub_flow:
+            elif scenario_hub_flow:
                 enabled.append(f'{side} {label}')
         if row.get(f'{side}_in_plane_induced_inflow') is None:
             reason = row.get(f'{side}_in_plane_induced_convergence_reason') or 'requires matched λ_i or Fig. A1-3 inputs'
@@ -3771,13 +3815,10 @@ def transition_blocker_audit(row, *, start_blocker=''):
             in_plane.append(f'{side.title()} {labels} — {details}')
     row['pitch_enabled_quantities'] = ' | '.join(enabled)
     groups = dict(
-        initial_state=start_blocker,
-        attitude=' | '.join(filter(None, (pitch, 'Dynamic roll, pitch and yaw require a supported attitude solution or histories'))),
+        initial_state='',
+        attitude='Dynamic roll, pitch and yaw require a supported attitude solution or histories',
         hub_airflow=' | '.join(hub), induced_inflow=' | '.join(induced), in_plane_forces=' | '.join(in_plane),
-        rotor=' | '.join(filter(None, (
-            BODY_VELOCITY_SKIP_REASON if flow_disabled else '',
-            'Missing ' + ', '.join(rotor_loads) + ' at the installed operating point' if rotor_loads else '',
-        ))),
+        rotor='Missing ' + ', '.join(missing_thrust) + ' at the installed operating point' if missing_thrust else '',
         airframe=' | '.join(filter(None, (
             row.get('aero_first_blocker') or (row.get('aero_reason') if not row.get('wing_alpha_missing_inputs') else ''),
             row.get('wing_freestream_reason'), row.get('wing_wake_reason'),
@@ -3795,13 +3836,11 @@ def transition_blocker_audit(row, *, start_blocker=''):
                  'histories and conversion control mixing (controls.xml, CR-166536 pp. A-21–A-28 and A-123–A-133)',
     )
     if row.get('mass_kg') is None:
-        groups['initial_state'] = ' | '.join(filter(None, (start_blocker, 'Aircraft operating mass')))
+        groups['initial_state'] = 'Aircraft operating mass'
     row.update({f'blocker_{group}': groups[group] for group, _ in PHASE2_BLOCKER_GROUPS})
-    missing_thrust = next((label for label in rotor_loads if label.endswith(' T')), '')
-    return (start_blocker or (BODY_VELOCITY_SKIP_REASON if flow_disabled else '')
-            or ('Aircraft operating mass' if row.get('mass_kg') is None else '') or pitch
-            or next(iter(flow_inputs), '') or missing_thrust or transition_hy_first_blocker(row)
-            or next(iter(rotor_loads), '') or 'Complete installed wing/airframe forces')
+    return (('Aircraft operating mass' if row.get('mass_kg') is None else '')
+            or next(iter(hub), '') or next(iter(missing_thrust), '') or transition_hy_first_blocker(row)
+            or next(iter(missing_hy), '') or 'Complete installed wing/airframe forces')
 
 
 def transition_vector(components, label, *, allow_planar=False):
@@ -4103,6 +4142,7 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     calculate. Use skip to disable the projection and its dependent loads.
     An existing pitch_attitude_deg selects user pitch. Opt into nasa-trim or
     fixed-test with pitch_mode, or use off to leave pitch unavailable.
+    NASA trim estimates the initial steady point and is usable while it holds.
     Select equation H/Y, illustrative H/Y or a31-reference display. Omit hy_mode to retain
     the legacy provider precedence for explicitly supplied rotor forces.
     """
@@ -4314,6 +4354,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
         assumptions.append(NASA_TRIM_PITCH_STATUS + '. ' + XV15_TRIM_PITCH['TRIM_PITCH_CONDITIONS'] + '.')
     elif pitch_mode == 'fixed-test':
         assumptions.append('Fixed test pitch is held constant as a software assumption.')
+    elif pitch_mode == 'user':
+        assumptions.append('User-prescribed pitch is held constant. Pitch-dependent loads are unvalidated.')
     if wants_demo and not prescribed:
         assumptions.append('Illustrative software test only. XV-15 aircraft performance is UNVALIDATED. '
                            'The planar integrator advances heading-level forward and up only.')
@@ -4362,6 +4404,10 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     start_blocker = conversion['reason'] if conversion is not None else ''
     supported_handoff = not (fixture or reduced_phase1_loads) and takeoff['motion']['takeoff_status'] == 'AIRBORNE'
     result['supported_handoff'] = supported_handoff
+    if not start_blocker and pitch_mode == 'nasa-trim' and not prescribed and initial_velocity_mps is None:
+        _, motion_reason = phase2_trim_airflow(state, environment)
+        if motion_reason == NASA_TRIM_VERTICAL_REASON:
+            start_blocker = motion_reason
     if not start_blocker and not legacy and (prescribed or not wants_demo) and not supported_handoff:
         missing_start = [flag for value, flag in (
             (prescribed_start_height_m, '--transition-start-height-m'),
@@ -4384,8 +4430,7 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     if start_blocker:
         result.update(final_state=retained_handoff, retained_start='PHASE 1 RETAINED STATE')
         result['first_blocker'] = start_blocker
-        result['reason'] = result['reason'] or (
-            f"Phase 1 ended {takeoff['motion']['takeoff_status']}. {start_blocker}." if not supported_handoff else start_blocker)
+        result['reason'] = result['reason'] or start_blocker
         preflight = dict(coefficient_audit | start_audit, **transition_environment_audit(environment),
                          audit_record='PREFLIGHT ONLY', phase2_time_s=None, simulation_time_s=retained_handoff.elapsed_s,
                          first_force_blocker=result['first_blocker'],
@@ -4397,11 +4442,12 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                          aircraft_transition_status='UNAVAILABLE', force_balance_status='NOT EVALUATED',
                          force_balance_reason=result['reason'],
                          aero_status='UNAVAILABLE', aero_reason=result['reason'],
+                         fuselage_alpha_deg=None, wing_alpha_deg=None, cl=None, cd=None,
                          phase2_requested_start_height_m=prescribed_start_height_m,
                          heading_deg=state.heading_deg, heading_status=start_audit['phase2_start_heading_source'],
                          body_u_mps=None, body_v_mps=None, body_w_mps=None, body_velocity_status='NOT EVALUATED')
         preflight.update(phase2_pitch_audit(state, environment, pitch_mode, constant_pitch,
-                                            explicit=explicit_pitch_mode, preflight=True))
+                                            explicit=explicit_pitch_mode, preflight_reason=start_blocker))
         preflight['phase2_start_pitch_source'] = preflight['pitch_attitude_status']
         if conversion is not None:
             preflight.update(left_nacelle_deg=retained_handoff.left_nacelle_angle_deg,
@@ -4427,6 +4473,7 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                 ('rotor_rpm_source', f'rotor.xml: {HOVER_RPM_XML_PATH}'),
                 ('hub_u_body_mps', None), ('hub_v_body_mps', None), ('hub_w_body_mps', None),
                 ('hub_u_mast_mps', None), ('hub_v_mast_mps', None), ('hub_w_mast_mps', None),
+                ('in_plane_lambda_zero', None), ('in_plane_induced_inflow', None),
                 ('wind_azimuth_rad', None), ('wind_azimuth_status', 'NOT EVALUATED'),
                 ('wind_azimuth_source', WIND_MAST_AZIMUTH_SOURCE),
                 ('wind_azimuth_reason', result['reason']),
@@ -4450,6 +4497,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
             preflight.update(phase2_hy_reference_source=f'{hy_reference["source"]} ({hy_reference["path"]})',
                              phase2_hy_reference_status='NOT EVALUATED', phase2_hy_reference_reason=start_blocker)
         preflight.update(six_dof_status='UNAVAILABLE', six_dof_reason=PHASE2_ATTITUDE_BLOCKER)
+        if nasa:
+            preflight.update(wing_pylon_lookup_query='NOT QUERIED', wing_pylon_lookup_status='NOT EVALUATED')
         for name, error in (('cl', polar.lift_table_error if nasa else ''),
                             ('cd', polar.drag_table_error if nasa else '')):
             preflight[f'{name}_lookup_kind'] = 'unavailable'
@@ -4469,13 +4518,17 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     time = 0.0
     step = 0
     landed = False
+    trim_start = None
     while True:
         if conversion is None:
             angles = nacelle_angles_at_time(flight_angles, (left_end, right_end), time, duration_s)
             state = replace(state, left_nacelle_angle_deg=angles[0], right_nacelle_angle_deg=angles[1])
-        pitch_audit = phase2_pitch_audit(state, environment, pitch_mode, constant_pitch, explicit=explicit_pitch_mode)
+        pitch_audit = phase2_pitch_audit(state, environment, pitch_mode, constant_pitch,
+                                        explicit=explicit_pitch_mode, trim_start=trim_start)
         if time == 0:
             start_audit['phase2_start_pitch_source'] = pitch_audit['pitch_attitude_status']
+        if pitch_mode == 'nasa-trim' and (time == 0 or pitch_audit['pitch_attitude_deg'] is None):
+            trim_start = pitch_audit
         state = replace(state, pitch_attitude_deg=pitch_audit['pitch_attitude_deg'])
         row = dict(coefficient_audit | start_audit, audit_record='PHASE 2 EVALUATION',
                    phase2_time_s=time, simulation_time_s=state.elapsed_s, height_agl_m=state.height_agl_m,
@@ -4580,8 +4633,9 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                 reasons.append('Missing ' + ', '.join(missing))
             balance_reason = '. '.join(reasons) or 'Both net force components and mass are required'
             hy_blocker = (transition_hy_first_blocker(row) if nasa and row.get('pitch_attitude_deg') is not None else '')
-            first_force_blocker = ((missing[0] if missing else hy_blocker or row.get('aero_first_blocker') or balance_reason)
-                                   if demonstration or legacy else physics_blocker)
+            first_force_blocker = physics_blocker
+            if (demonstration or legacy) and not row.get('phase2_blocked_calculations'):
+                first_force_blocker = next(iter(missing), '') or hy_blocker or row.get('aero_first_blocker') or balance_reason
             if not legacy and not demonstration:
                 balance_reason = 'Aircraft motion requires complete translational loads. ' + physics_blocker + '.'
         elif demonstration:
@@ -4784,7 +4838,7 @@ def compact_aero_reason(row):
     ) if row.get(key) == 'UNAVAILABLE']
     if missing:
         return 'NASA-corrected wing AoA requires ' + ', '.join(missing)
-    return 'NASA-corrected wing AoA unavailable. Missing or invalid ' + details.split(', ', 1)[0]
+    return 'NASA-corrected wing AoA requires ' + details
 
 
 def report_nacelle_conversion(conversion, total_end_s):
@@ -4805,52 +4859,17 @@ def report_nacelle_conversion(conversion, total_end_s):
 
 
 def report_hy_blockers(row):
-    """Show the gates the NASA equations reached, followed by the missing terms."""
-    if (row.get('body_velocity_reason') == BODY_VELOCITY_SKIP_REASON
-            or row.get('audit_record') == 'PREFLIGHT ONLY'
-            or row.get('phase2_hy_mode') == 'a31-reference'):
-        reason = (A31_HY_DISPLAY_REASON if row.get('phase2_hy_mode') == 'a31-reference'
-                  else row['blocker_in_plane_forces'])
+    blocker = transition_hy_first_blocker(row)
+    if blocker:
         print('Rotor H/Y force blockers')
-        print_report_bullets((reason,))
-        return
-
-    def symbols(label):
-        for plain, printed in (('lambda_i', 'λᵢ'), ('lambda_0', 'λ₀'), ('lambda', 'λ'), ('λ_i', 'λᵢ'),
-                               ('Omega prime', 'Ω′'), ('xi from', 'ξ from'), ('ratio mu', 'ratio μ'),
-                               ('density rho', 'density ρ'), ('solidity sigma', 'solidity σ'),
-                               ('tan(delta3)', 'tan(δ₃)'), ('Q6', 'Q₆')):
-            label = label.replace(plain, printed)
-        return label
-
-    groups = {}
-    for side in ('left', 'right'):
-        first = {}
-        for axis in ('h', 'y'):
-            for blocker in report_blocker_items(row.get(f'{side}_nasa_rotor_{axis}_first_blockers', '')):
-                first.setdefault(symbols(blocker), []).append(axis.upper())
-        first_lines = tuple((detail, '/'.join(axes)) for detail, axes in first.items())
-        unresolved = row.get(f'{side}_nasa_in_plane_missing_inputs', '')
-        missing = tuple(dict.fromkeys(map(symbols, report_blocker_items(unresolved))))
-        missing = tuple(item for item in missing if item not in first)
-        if first_lines or missing:
-            groups.setdefault((first_lines, missing), []).append(side.title())
-    if groups:
-        print('Rotor H/Y force blockers')
-    for (first_lines, missing), sides in groups.items():
-        print(f'  {" and ".join(sides)} {"rotors" if len(sides) == 2 else "rotor"}')
-        for detail, axes in first_lines:
-            print(f'    • First {axes} blocker — {detail}')
-        if missing:
-            print('    Other unavailable equation inputs')
-            print_report_bullets(missing, indent='    ')
+        print_report_bullets(('First H/Y blocker — ' + blocker.replace('lambda_i', 'λᵢ'),))
 
 
 def report_hy_reference(transition, row):
     source = row.get('phase2_hy_reference_source')
     if not source:
-        if transition.get('hy_mode') == 'equation' and row.get('blocker_in_plane_forces') and transition['rows']:
-            print('H/Y input file — none supplied. --phase2-hy-inputs FILE can fill missing operating inputs.')
+        if transition.get('hy_mode') == 'equation' and row.get('blocker_in_plane_forces'):
+            print('H/Y input file — none supplied. Supply condition-matched inputs with --phase2-hy-inputs FILE.')
         return
     print(f'H/Y reference input — {source}')
     previous_status = None
@@ -4878,126 +4897,25 @@ def report_hy_reference(transition, row):
 
 
 def report_phase2_missing_data(result, row):
-    """Summarize independent gaps without repeating downstream unavailable loads."""
-    def group(title, items):
-        if items:
-            print(title)
-            for number, item in enumerate(items, 1):
-                print(f"  {number}. " + ' — '.join(item))
-
-    def group_blockers(title, field):
-        details = row.get(f'blocker_{field}')
-        if details:
-            print(title)
-            entries = {}
-            for entry in report_blocker_items(details):
-                side, _, detail = entry.partition(' ')
-                if side in ('Left', 'Right'):
-                    entries.setdefault(detail, []).append(side)
-                else:
-                    entries.setdefault(entry, [])
-            for detail, sides in entries.items():
-                prefix = ' and '.join(sides) + ' ' if sides else ''
-                if field == 'induced_inflow':
-                    label, _, missing = detail.replace(' — UNRESOLVED. ', ' — ').partition(' — Missing or invalid: ')
-                    if missing:
-                        print(f'  {prefix}{label} — missing inputs for Fig. A1-3')
-                        print_report_bullets(missing.partition('. ')[0].split(', '), indent='    ')
-                        continue
-                print_report_bullets([prefix + detail])
-
-    def rotor_gap(field):
-        return any(row.get(f'{side}_{field}') is None for side in ('left', 'right'))
-
-    def installed_load_missing(axis):
-        return rotor_gap(f'rotor_{axis}_n') or any(
-            illustrative_rotor_status(row.get(f'{side}_rotor_{axis}_status')) for side in ('left', 'right'))
-
-    pitch_enabled = row.get('pitch_enabled_quantities', '')
-    if pitch_enabled:
-        print('\nPitch-enabled calculations')
-        print_report_bullets(pitch_enabled.split(' | '))
     print('\nPHYSICS DATA STILL MISSING')
-    conversion = result.get('conversion')
-    start_blocker = row.get('blocker_initial_state', '')
-    supported_handoff = result['supported_handoff']
-    height_source = row['phase2_start_height_source']
-    inherited_height = height_source == 'PHASE 1 RETAINED STATE'
-    start = []
-    if 'positive height AGL' in start_blocker or (not supported_handoff and inherited_height):
-        start.append(('Start height AGL', 'establish a physically supported handoff',
-                      row['phase1_handoff_model_status'] if inherited_height else height_source,
-                      'Supply a supported height with --transition-start-height-m.'))
-    if not supported_handoff and row['phase2_start_velocity_source'] == 'PHASE 1 RETAINED STATE':
-        start.append(('Start velocity', 'establish physically supported motion and airflow', row['phase1_handoff_model_status'],
-                      'Supply supported forward/right/up velocity with --transition-start-velocity.'))
-    if conversion and conversion['status'] == 'BLOCKED':
-        start.append(('Starting nacelle angles', 'initialize conversion', 'geometry.xml',
-                      'Supply left/right angles with --transition-start.'))
-    if row.get('mass_kg') is None:
-        start.append(('Aircraft mass', 'calculate weight and acceleration', 'mass.xml',
-                      'Supply mass for the operating configuration.'))
-    group('Start state', start)
-
-    attitude = []
-    if row.get('pitch_attitude_deg') is None and row['body_velocity_mode'] == 'CALCULATE':
-        attitude.append(('Aircraft pitch', 'project airflow into body axes', row.get('pitch_attitude_source') or 'Unavailable',
-                         row.get('pitch_attitude_reason') or 'Supply --transition-pitch-deg.'))
-    attitude.append(('Attitude and body-rate histories', 'resolve changing airflow and attitude',
-                     'CR-166536 pp. A-189–A-222', 'Supply time-aligned roll/pitch/yaw and p/q/r.'))
-    group('Attitude', attitude)
-
-    flow = []
-    if rotor_gap('rotor_rpm'):
-        flow.append(('Operating rotor RPM', 'scale tip speed and hub-flow ratios', 'rotor.xml (design hover)',
-                     'Supply time-aligned shaft RPM for each rotor.'))
-    group_blockers('External hub airflow blockers', 'hub_airflow')
-    group('Operating rotor speed', flow)
-    group_blockers('Rotor-induced inflow λᵢ blockers', 'induced_inflow')
-    report_hy_blockers(row)
-
-    forces = []
-    if installed_load_missing('t'):
-        forces.append(('Installed per-rotor thrust T', 'resolve axial load at the operating point',
-                       'CR-166536 pp. A-24–A-25', 'Supply matched thrust measurements or a thrust map.'))
-    group('Rotor forces', forces)
-
-    airframe = []
-    state = result['final_state']
-    common_mast = row.get('beta_m_deg')
-    if (common_mast is None and state.left_nacelle_angle_deg is not None
-            and state.left_nacelle_angle_deg == state.right_nacelle_angle_deg):
-        common_mast = 90 - state.left_nacelle_angle_deg
-    if row.get('wing_wake_status', 'UNAVAILABLE') == 'UNAVAILABLE' and (common_mast is None or common_mast <= 30):
-        airframe.append(('Wing wake footprint and local loads', 'resolve wake-immersed wing forces',
-                         'CR-166536 pp. A-60, A-69–A-70', 'Supply matched immersed area and local load data.'))
-    if row.get('wing_alpha_deg') is not None and (row.get('cl') is None or row.get('cd') is None):
-        airframe.append(('Wing-pylon polar coverage', 'resolve lift and drag at the evaluated condition',
-                         'CR-166536 Appendix B, Tables 4-I–4-V', row['aero_reason']))
-    airframe.extend((
-        ('Fuselage load tables', 'resolve body forces and moments', 'CR-166536 pp. A-41–A-44, B-26–B-30',
-         'Recover the dimensioned AoA and sideslip tables.'),
-        ('Horizontal tail load data', 'resolve stabilizer forces and moments', 'CR-166536 pp. A-78–A-88',
-         'Supply stabilizer coefficients and local wake data.'),
-        ('Vertical tail load data', 'resolve fin forces and moments', 'CR-166536 pp. A-89–A-102',
-         'Supply fin coefficients and local flow data.'),
-    ))
-    group('Wing/airframe', airframe)
-
-    group('CG, moments and inertia', (
-        ('Operating CG and load-point geometry', 'resolve moment arms and hub rate corrections',
-         'CR-166536 pp. A-18–A-19, 43', 'Supply signed CG-to-hub and airframe load arms.'),
-        ('Rotor hub couples', 'complete the CG moment balance', 'CR-166536 pp. A-31–A-33',
-         'Supply shaft and flapping couples for each rotor.'),
-        ('Operating inertia tensor', 'solve angular acceleration', 'inertia.xml and CR-166536 pp. 42–43',
-         'Supply moments and products of inertia for the conversion configuration.'),
-    ))
-    group('Controls', (
-        ('Rotor collective and cyclic', 'resolve blade pitch and control response', 'CR-166536 pp. A-21, A-123–A-133',
-         'Supply root collective and A1/B1 histories with the conversion mixer.'),
-        ('Surface deflection histories', 'resolve control-induced loads', 'controls.xml and CR-166536 pp. A-123–A-133',
-         'Supply time-aligned aileron, elevator and rudder deflections.'),
-    ))
+    downstream = row.get('phase2_blocked_calculations')
+    if downstream:
+        if result['status'] != 'UNAVAILABLE':
+            print(f"First active blocker — {row['first_physics_blocker']}")
+        print(f'Blocked calculations — {downstream}.')
+        if row['pitch_attitude_reason'] == NASA_TRIM_VERTICAL_REASON and not result['rows']:
+            print('Enter a forward, level Phase 2 state or select another pitch mode.')
+            print('Start overrides: --transition-start-height-m METERS --transition-start-velocity FORWARD:RIGHT:UP.')
+        return
+    if result['status'] != 'UNAVAILABLE':
+        print(f"First active blocker — {row['first_physics_blocker']}")
+    if row.get('blocker_hub_airflow'):
+        print('Blocked calculations — dependent rotor inflow, H/Y and wing AoA.')
+    elif transition_hy_first_blocker(row):
+        report_hy_blockers(row)
+        if row.get('wing_alpha_deg') is None and row.get('aero_selected_model') == 'nasa':
+            print('Blocked calculations — complete rotor loads and rotor-corrected wing AoA and CL/CD.')
+    print('Complete aircraft response requires installed forces, moments, inertia and control histories.')
 
 
 def report_phase2_pitch(row):
@@ -5010,10 +4928,14 @@ def report_phase2_pitch(row):
         print('  ' + row['pitch_attitude_reason'])
     if row.get('pitch_trim_conditions'):
         print('  Chart conditions — ' + row['pitch_trim_conditions'])
-        print('  Chart reading — ' + row['pitch_trim_uncertainty'])
         speed, angle = row['pitch_trim_airspeed_kt'], row['pitch_trim_nacelle_deg']
         if speed is not None and angle is not None:
-            print(f'  Chart inputs — {speed:.4g} kt airspeed, {angle:g}° nacelle')
+            print(f'  Chart inputs — {speed:.4g} kt forward airspeed, {angle:g}° nacelle')
+            print('  Chart reading — ' + row['pitch_trim_uncertainty'])
+        elif row['pitch_trim_rejected_speed_kt'] is not None:
+            print(f"  {row['pitch_trim_rejected_speed_kt']:.4g} kt (speed magnitude, rejected for trim lookup)")
+    if row.get('phase2_load_attitude_basis'):
+        print(f"  Pitch-dependent loads — {row['phase2_load_attitude_basis']}")
 
 
 def report_timed_transition(result, audit_path=None, *, verbose=False, show_pitch=True):
@@ -5048,6 +4970,17 @@ def report_timed_transition(result, audit_path=None, *, verbose=False, show_pitc
         print(f"Conversion elapsed — {conversion['elapsed_s']:.6g} / {conversion['requested_s']:.6g} s "
               f"({conversion['status']})")
     print(f"Forward-flight elapsed — {elapsed:.6g} / {result['requested_s']:.6g} s")
+    if rows:
+        first = rows[0]
+        velocity = ':'.join(f"{first[key]:.4g}" for key in (
+            'forward_velocity_mps', 'lateral_velocity_mps', 'vertical_velocity_mps'))
+        height_source = first['phase2_start_height_source']
+        velocity_source = first['phase2_start_velocity_source']
+        test_state = (height_source == velocity_source == 'USER-PRESCRIBED'
+                      and first['pitch_attitude_status'] == FIXED_TEST_PITCH_STATUS)
+        label = 'Phase 2 start — PRESCRIBED TEST STATE / UNVALIDATED' if test_state else 'Phase 2 start'
+        print(f"{label} — {first['height_agl_m']:.4g} m AGL ({height_source}), "
+              f'{velocity} m/s ground velocity forward:right:up ({velocity_source})')
     blocker = result['first_blocker'] or result['reason']
     if mode != 'STRICT' and status == 'UNAVAILABLE':
         if rows and rows[-1]['aero_reason']:
@@ -5658,7 +5591,7 @@ def report_transition_csvs(result, checkpoints, audit_path):
     aero_fields = (
         'audit_record', 'phase2_time_s', 'trajectory_status', 'trajectory_source', 'phase2_force_balance_role',
         'body_velocity_mode', 'body_velocity_status', 'body_velocity_reason',
-        *PHASE2_PITCH_FIELDS, 'pitch_trim_airspeed_kt', 'pitch_trim_nacelle_deg',
+        *PHASE2_PITCH_FIELDS, 'pitch_trim_airspeed_kt', 'pitch_trim_nacelle_deg', 'pitch_trim_rejected_speed_kt',
         'air_forward_mps', 'air_lateral_mps', 'air_up_mps', 'airspeed_mps', 'spatial_airspeed_mps', 'air_relative_velocity_status',
         'air_density_kg_m3', 'air_density_status',
         'gamma_deg', 'gamma_status', 'fuselage_alpha_deg', 'fuselage_alpha_status',
@@ -5666,7 +5599,7 @@ def report_transition_csvs(result, checkpoints, audit_path):
         'wing_alpha_deg', 'wing_alpha_status', 'requested_mast_deg', 'requested_mast_status', 'table_mast_deg',
         'flap_deg', 'flaperon_deg', 'transition_flaps_status', 'mach',
         'cl', 'cd', 'q_pa', 'aero_reference_area_m2', 'lift_n', 'drag_n',
-        'wing_forward_n', 'wing_up_n', 'wing_pylon_lookup_status',
+        'wing_forward_n', 'wing_up_n', 'wing_pylon_lookup_query', 'wing_pylon_lookup_status',
         'wing_cm', 'wing_pitch_wind_nm', 'wing_pitch_status', 'wing_pitch_reason', 'wing_pitch_source',
         'wing_freestream_area_m2', 'wing_freestream_status', 'wing_freestream_reason', 'wing_freestream_source',
         'wing_wake_status', 'wing_wake_reason', 'wing_wake_source', 'spinner_drag_n', 'spinner_status',
@@ -5681,7 +5614,7 @@ def report_transition_csvs(result, checkpoints, audit_path):
         'aero_status', 'aero_reason', 'aero_source', 'aero_user_source', 'aero_validation',
         'aero_selected_model', 'aero_model_selection_source',
         *(f'{name}_lookup_{field}' for name in ('cl', 'cd')
-          for field in ('kind', 'source', 'mach_band', 'interpolation', 'reason')),
+          for field in ('kind', 'csv', 'source', 'rows', 'mach_band', 'interpolation', 'reason')),
     )
     write_transition_report(report_dir / 'stage2_aero.csv', aero_fields, companion_rows)
 
@@ -6174,6 +6107,7 @@ def check_nasa_wing_lookup():
             print(f"    {trace[prefix + 'reason'] or reason}")
         else:
             print(f"  {name} = {value:g} | {kind} | {source} | {'PASS' if passed else 'FAIL'}")
+            print(f"    {trace[prefix + 'csv']} | {trace[prefix + 'rows']}")
         if not passed:
             print(f'    Expected {expected_value:g} | exact | {expected_source}')
     print('Overall — ' + ('PASS' if all_passed else 'FAIL'))
@@ -6195,12 +6129,7 @@ def report_coefficient_lookup(transition, polar):
         if polar.user_source:
             print(f'  Source metadata — {polar.user_source}')
     if not rows:
-        print('  • CL — unavailable')
-        if nasa and polar.lift_table_error:
-            print(f'    {polar.lift_table_error}')
-        print('  • CD — unavailable')
-        if nasa and polar.drag_table_error:
-            print(f'    {polar.drag_table_error}')
+        print('  CL/CD lookup — NOT QUERIED' if nasa else '  CL/CD — NOT EVALUATED')
         print('  Phase 2 wing forces — NOT EVALUATED')
         print_report_bullets(report_blocker_items(transition['first_blocker'] or transition['reason']), indent='    ')
         return
@@ -6213,7 +6142,10 @@ def report_coefficient_lookup(transition, polar):
         value = row.get(key)
         return 'unavailable' if value is None else f'{value:.6g}{suffix}'
 
-    for row in rows:
+    displayed = rows if len(rows) <= 3 else (rows[0], rows[-1])
+    if len(displayed) < len(rows):
+        print(f'  First and last of {len(rows)} evaluations. See stage2_aero.csv for every evaluation.')
+    for row in displayed:
         query = [f"Phase 2 t = {row['phase2_time_s']:g} s"]
         if polar is not None:
             query.append(f"wing AoA {query_value(row, 'wing_alpha_deg', '°')}")
@@ -6222,11 +6154,13 @@ def report_coefficient_lookup(transition, polar):
         print('  ' + ' · '.join(query))
         if row['wing_alpha_deg'] is not None:
             print(f"    AoA basis — {row['wing_alpha_status']}")
-        shared_blocker = ''
-        if nasa and row['wing_pylon_lookup_status'] in ('UNAVAILABLE / WING AOA REQUIRED',
-                                                       'UNAVAILABLE / MACH REQUIRED'):
-            print(f"    CL/CD lookup — {row['wing_pylon_lookup_status']}")
-            shared_blocker = compact_aero_reason(row)
+        if nasa:
+            query_status = row.get('wing_pylon_lookup_query', 'NOT QUERIED')
+            print(f"    CL/CD lookup — {query_status} | {row['wing_pylon_lookup_status']}")
+            if query_status == 'NOT QUERIED':
+                reason = compact_aero_reason(row) or row.get('aero_first_blocker')
+                print_report_bullets(report_blocker_items(reason), indent='      ')
+                continue
         for name in ('cl', 'cd'):
             value, kind = row.get(name), row[f'{name}_lookup_kind']
             text = labels[kind] if value is None else f'{value:.6g} — {labels[kind]}'
@@ -6236,14 +6170,16 @@ def report_coefficient_lookup(transition, polar):
             if source:
                 text += f" · {source}" if value is not None else f" · eligible tables {source}"
             print(f'    • {name.upper()} — {text}')
+            filename = row.get(f'{name}_lookup_csv')
+            table_rows = row.get(f'{name}_lookup_rows')
+            if filename:
+                print(f'      {filename}' + (f' · {table_rows}' if table_rows else ''))
             if row.get(f'{name}_lookup_mach_band'):
                 for band in row[f'{name}_lookup_mach_band'].split(' | '):
                     print(f'      Mach band — {band}')
-            if value is None and not shared_blocker:
+            if value is None:
                 reason = row.get(f'{name}_lookup_reason') or row.get('aero_first_blocker') or compact_aero_reason(row)
                 print_report_bullets(report_blocker_items(reason), indent='      ')
-        if shared_blocker:
-            print_report_bullets(report_blocker_items(shared_blocker), indent='      ')
     final = rows[-1]
     loads = (final['lift_n'], final['drag_n'])
     load_status = ('CALCULATED' if None not in loads else
@@ -6279,11 +6215,13 @@ def report_status_summary(takeoff, transition, polar, *, verbose=False):
         print('Rotor geometry')
         print_report_table([label for label, _ in geometry],
                            [tuple(report_cell(row.get(key)) for _, key in geometry)])
-        print('External hub flow')
-        print_report_table(('Rotor', 'Effective Ω′R (m/s)', 'μ', 'λ₀', 'ξ (rad)'), [
+        print('External hub flow — CR-166536 Appendix A')
+        print_report_table(('Rotor', 'Effective Ω′R (m/s)', 'μ', 'λ₀', 'ξ (rad)', 'Ratios / azimuth status'), [
             (side.title(), *(report_cell(row.get(key)) for key in (
                 f'{side}_in_plane_effective_tip_speed_mps',
-                f'mu_{side}', f'{side}_in_plane_lambda_zero', f'{side}_wind_azimuth_rad')))
+                f'mu_{side}', f'{side}_in_plane_lambda_zero', f'{side}_wind_azimuth_rad')),
+             ' / '.join(dict.fromkeys(row.get(f'{side}_{key}_status', 'UNAVAILABLE') for key in (
+                 'advance_ratio', 'in_plane_lambda_zero', 'wind_azimuth'))))
             for side in ('left', 'right')])
         if not verbose:
             for side in ('left', 'right'):
@@ -6314,10 +6252,14 @@ def report_status_summary(takeoff, transition, polar, *, verbose=False):
         force_keys = [f'{side}_nasa_rotor_{axis}_n' for side in ('left', 'right') for axis in ('h', 'y')]
         calculated = [row[f'{key}_status'] for key in force_keys if row.get(key) is not None]
         status = 'CALCULATED' if len(calculated) == 4 else 'PARTIAL' if calculated else 'UNAVAILABLE'
-        print(f'{force_label} — {status} ({len(calculated)} of 4 calculated)')
+        basis = ' | ILLUSTRATIVE / UNVALIDATED' if hy_mode == 'illustrative' and calculated else ''
+        print(f'{force_label} — {status} ({len(calculated)} of 4 calculated){basis}')
         if hy_mode == 'illustrative':
             groups = {}
             for side in ('left', 'right'):
+                if (row.get(f'{side}_rotor_t_n') is not None
+                        and row.get(f'{side}_rotor_t_source', '').startswith('Held Phase 1 axial thrust')):
+                    print(f"  {side.title()} axial T = {row[f'{side}_rotor_t_n']:.6g} N | held from Phase 1")
                 assumed = []
                 for field in ILLUSTRATIVE_HY_DEFAULTS:
                     audit_field = 'h_lambda_coefficient' if field == 'h_inflow_c1_per_rotor' else field
@@ -6401,6 +6343,49 @@ def report_run_inputs(aircraft, environment, takeoff, phase1_s, phase2_s, dt, en
         print(f'Fixed CT: {ct if ct is not None else "UNAVAILABLE"}; blade collective-pitch input is not used by this model.')
 
 
+def ask_phase2_start(handoff, height, velocity, *, required=False):
+    inherited = (handoff.forward_velocity_mps, handoff.lateral_velocity_mps, handoff.vertical_velocity_mps)
+    velocity_label = ':'.join(f'{value:.4g}' for value in inherited)
+    print(f'\nPhase 1 handoff — {handoff.height_agl_m:.4g} m AGL, {velocity_label} m/s forward:right:up.')
+    print('To prescribe missing start values, enter height AGL and heading-level ground velocity. '
+          'Smoke example: 20 m AGL, 25:0:0 m/s (prescribed software test).')
+    print('CLI overrides: --transition-start-height-m and --transition-start-velocity. '
+          '--transition-kinematic supplies its own constant velocity. Entered CLI values are used as supplied.')
+    if not required:
+        while True:
+            answer = input('Phase 2 start [inherit/enter, default inherit]: ').strip().lower()
+            if answer in ('', 'inherit', 'enter'):
+                break
+            print('Please enter inherit or enter.')
+        if answer != 'enter':
+            return height, velocity
+    while height is None:
+        height = ask_float('Phase 2 start height AGL (m)', minimum=0)
+    while velocity is None:
+        answer = input('Phase 2 start ground velocity (FORWARD:RIGHT:UP m/s): ').strip()
+        try:
+            velocity = transition_vector(map(float, answer.split(':')), 'Phase 2 start velocity')
+        except ValueError:
+            print('Enter three finite values in FORWARD:RIGHT:UP format, such as 25:0:0.')
+    return height, velocity
+
+
+def ask_phase2_pitch():
+    print('\nPhase 2 pitch — User supplies pitch, NASA trim reads the initial steady-trim point, '
+          'Fixed test uses a software assumption, and Off leaves pitch unavailable.')
+    while True:
+        answer = input('Phase 2 pitch mode [user/nasa-trim/fixed-test/off, default off]: ').strip().lower()
+        if not answer or answer in PITCH_MODES:
+            break
+        print('Please enter user, nasa-trim, fixed-test or off.')
+    source = 'Interactive Phase 2 pitch prompt' if answer else 'Interactive Phase 2 pitch prompt (default)'
+    pitch = None
+    if answer in ('user', 'fixed-test'):
+        while pitch is None:
+            pitch = ask_float(f'Phase 2 {answer} pitch (deg, nose-up positive)')
+    return answer or None, pitch if answer == 'user' else None, pitch if answer == 'fixed-test' else None, source
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='TMPE :: XV-15 HELICOPTER TAKEOFF')
     parser.add_argument('-v', '--verbose', action='store_true',
@@ -6444,9 +6429,10 @@ def main(argv=None):
     transition_mode.add_argument('--transition-force-demo', action='store_true',
                                  help='opt into the illustrative forward/up integrator with assumed loads')
     parser.add_argument('--transition-start-velocity', metavar='FORWARD:RIGHT:UP',
-                        help='prescribe initial ground-relative velocities in m/s for strict mode or a force demonstration')
+                        help='override the inherited Phase 1 velocity with heading-level ground velocity in m/s '
+                             'for strict mode or a force demonstration')
     parser.add_argument('--transition-start-height-m', type=float, metavar='METERS',
-                        help='prescribe initial height above ground; force demo can inherit an airborne Phase 1 fixture')
+                        help='override the inherited Phase 1 height with an initial height above ground')
     standalone = parser.add_mutually_exclusive_group()
     standalone.add_argument('--trim-benchmark', action='store_true',
                             help='compare the standalone TR-1195-1 p. A-31 trim point')
@@ -6457,7 +6443,8 @@ def main(argv=None):
     parser.add_argument('--phase2-illustrative-hy', action='store_true',
                         help='shorthand for --phase2-hy-mode illustrative')
     parser.add_argument('--phase2-hy-inputs', type=Path, metavar='FILE',
-                        help='apply hand-calculated rotor inputs from JSON at their matching Phase 2 reference condition')
+                        help='apply condition-matched per-rotor operating inputs from JSON '
+                             '(schema in docs/TMPE_TRANSITION.md, Hand-calculated H/Y inputs)')
     wing_model = parser.add_mutually_exclusive_group()
     wing_model.add_argument('--transition-polar', type=Path,
                             help='select user wing coefficients from a CSV with header alpha_deg,cl,cd')
@@ -6736,7 +6723,8 @@ def main(argv=None):
                               capture_animation=capture_animation, **collective_options)
     body_velocity_mode = args.transition_body_velocity_mode
     body_velocity_mode_source = '--transition-body-velocity-mode' if body_velocity_mode else 'TMPE CLI default'
-    if mode_option is None:
+    interactive_modes = mode_option is None
+    if interactive_modes:
         print('\nPhase 2 mode — Yes for strict physics. No for the illustrative force demonstration.')
         while True:
             answer = input('Use strict physics for Phase 2? [y/n]: ').strip().lower()
@@ -6776,27 +6764,30 @@ def main(argv=None):
             body_velocity_mode_source = ('Interactive Phase 2 body-velocity prompt' if answer else
                                          'Interactive Phase 2 body-velocity prompt (default)')
         if pitch_mode is None and user_pitch is None and fixed_test_pitch is None:
-            print('\nPhase 2 pitch — User supplies pitch, NASA trim reads the steady-trim chart, '
-                  'Fixed test uses a software assumption, and Off leaves pitch unavailable.')
-            while True:
-                answer = input('Phase 2 pitch mode [user/nasa-trim/fixed-test/off, default off]: ').strip().lower()
-                if not answer or answer in PITCH_MODES:
-                    break
-                print('Please enter user, nasa-trim, fixed-test or off.')
-            pitch_mode = answer or None
-            selected_pitch_mode = answer or 'off'
-            pitch_mode_source = ('Interactive Phase 2 pitch prompt' if answer else
-                                 'Interactive Phase 2 pitch prompt (default)')
-            if selected_pitch_mode in ('user', 'fixed-test'):
-                prompt = 'Phase 2 user pitch' if selected_pitch_mode == 'user' else 'Phase 2 fixed-test pitch'
-                pitch = ask_float(f'{prompt} (deg, nose-up positive)')
-                while pitch is None:
-                    print('Enter a pitch value, including zero if applicable.')
-                    pitch = ask_float(f'{prompt} (deg, nose-up positive)')
-                if selected_pitch_mode == 'user':
-                    user_pitch = pitch
-                else:
-                    fixed_test_pitch = pitch
+            pitch_mode, user_pitch, fixed_test_pitch, pitch_mode_source = ask_phase2_pitch()
+    start_height = args.transition_start_height_m
+    start_velocity = prescribed_velocity if prescribed_velocity is not None else initial_velocity
+    if (interactive_modes or sys.stdin.isatty()) and None in (start_height, start_velocity):
+        handoff = initialize_transition(result)
+        start_height, start_velocity = ask_phase2_start(handoff, start_height, start_velocity)
+        if start_velocity is None:
+            handoff = replace(handoff, heading_deg=args.transition_heading_deg or 0.0)
+            _, motion_reason = phase2_trim_airflow(handoff, environment)
+            if pitch_mode == 'nasa-trim' and motion_reason == NASA_TRIM_VERTICAL_REASON:
+                print(NASA_TRIM_VERTICAL_REASON)
+                while True:
+                    answer = input('Enter a forward, level start state or select pitch [state/pitch/stop, default stop]: ')
+                    answer = answer.strip().lower()
+                    if answer in ('', 'state', 'pitch', 'stop'):
+                        break
+                    print('Please enter state, pitch or stop.')
+                if answer == 'state':
+                    start_height, start_velocity = ask_phase2_start(handoff, start_height, None, required=True)
+                elif answer == 'pitch':
+                    pitch_mode, user_pitch, fixed_test_pitch, pitch_mode_source = ask_phase2_pitch()
+        if prescribed_velocity is None:
+            initial_velocity = start_velocity
+    selected_pitch_mode, _ = select_transition_pitch(pitch_mode, user_pitch, fixed_test_pitch)
     if body_rate_mode is None and initial_rates is None:
         body_rate_mode, body_rate_mode_source = 'fixed', 'TMPE CLI default'
     if illustrative_hub_offsets is not None and body_rate_mode != 'prescribed':
@@ -6815,7 +6806,7 @@ def main(argv=None):
                                          illustrative_rotor_flow=args.illustrative_rotor_flow,
                                          heading_deg=args.transition_heading_deg, roll_attitude_deg=args.transition_roll_deg,
                                          prescribed_velocity_mps=prescribed_velocity,
-                                         prescribed_start_height_m=args.transition_start_height_m,
+                                         prescribed_start_height_m=start_height,
                                          prescribed_start_angles_deg=prescribed_start_angles,
                                          initial_velocity_mps=initial_velocity, initial_body_rates_rad_s=initial_rates,
                                          body_rate_mode=body_rate_mode, body_rates_rad_s=body_rates,

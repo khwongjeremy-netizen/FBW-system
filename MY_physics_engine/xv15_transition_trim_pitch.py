@@ -46,8 +46,7 @@ def curve_pitch(points, airspeed_kt):
     return linear_pitch(airspeed_kt, points[index - 1], points[index])
 
 
-def estimate_trim_pitch(airspeed_kt, nacelle_deg):
-    """Interpolate inside one curve or the shared span of adjacent curves."""
+def _trim_pitch_coverage(airspeed_kt, nacelle_deg):
     if not TRIM_PITCH_CURVES:
         return None, 'NASA trim pitch dataset unavailable until digitized'
     angles = tuple(TRIM_PITCH_CURVES)
@@ -66,9 +65,24 @@ def estimate_trim_pitch(airspeed_kt, nacelle_deg):
         coverage = (f'the {lower_angle}° curve' if lower_angle == upper_angle else
                     f'the shared {lower_angle}° and {upper_angle}° curves')
         return None, f'Airspeed {airspeed_kt:.4g} kt is outside digitized coverage ({low_speed}–{high_speed} kt) for {coverage}'
+    return (lower_angle, upper_angle), ''
 
-    lower_pitch = curve_pitch(lower_curve, airspeed_kt)
+
+def trim_pitch_coverage_reason(airspeed_kt, nacelle_deg):
+    """Check the chart domain without interpolating or assigning a pitch."""
+    _, reason = _trim_pitch_coverage(airspeed_kt, nacelle_deg)
+    return reason
+
+
+def estimate_trim_pitch(airspeed_kt, nacelle_deg):
+    """Interpolate inside one curve or the shared span of adjacent curves."""
+    angles, reason = _trim_pitch_coverage(airspeed_kt, nacelle_deg)
+    if angles is None:
+        return None, reason
+
+    lower_angle, upper_angle = angles
+    lower_pitch = curve_pitch(TRIM_PITCH_CURVES[lower_angle], airspeed_kt)
     if lower_angle == upper_angle:
         return lower_pitch, ''
-    upper_pitch = curve_pitch(upper_curve, airspeed_kt)
+    upper_pitch = curve_pitch(TRIM_PITCH_CURVES[upper_angle], airspeed_kt)
     return linear_pitch(nacelle_deg, (lower_angle, lower_pitch), (upper_angle, upper_pitch)), ''
