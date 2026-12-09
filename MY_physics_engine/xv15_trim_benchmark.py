@@ -1,23 +1,28 @@
-"""One GTRS model trim printout, transcribed from the supplied TR-1195-1 p. A-31 scan."""
+"""The CR-166537 A-31 GTRS trim benchmark and its runtime comparisons."""
 
+import csv
 import math
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
 
+TRIM_DATA_PATH = Path(__file__).with_name('data(v.2)') / 'xv15_hy_trim_benchmark.csv'
 TRIM_SOURCE = 'TR-1195-1 p. A-31, Aircraft Trim Flight Conditions'
-# Keep the printed precision and units apart from the SI values used by TMPE.
-TRIM = dict(airspeed_kt='80.00', calibrated_airspeed_kt='80.01', nacelle_deg='75.0', mast_deg='15.00',
-            gross_weight_lb='13000.0', altitude_ft='5000.00', rpm='589.00', flap_deg='40', flaperon_deg='25',
-            body_velocity_fps=('135.0', '0.2013E-07', '1.544'), body_rates_deg_s=('0.0000E+00',) * 3,
-            alpha_deg='0.655', pitch_deg='0.655', sideslip_deg='0.000', roll_deg='0.000', yaw_deg='0.000',
-            density_slug_ft3='0.2377E-02', ambient_temp_printed_deg_r='288.16', outside_temp_c='15.00')
-COMMON_PRINTED = dict(h_lbf='147.18', y_lbf='29.77', tip_speed_fps='902.1', tip_mach='0.8080',
-                      advance_ratio='0.1697', total_inflow_ratio='0.0611', ct='0.006518', cp='0.000556',
-                      cd='0.015399', power_shp='540.4', torque_ft_lbf='4819.', coning_deg='2.2096',
-                      longitudinal_flap_deg='0.2945', lateral_flap_deg='3.0553', theta0_deg='42.6151',
-                      b1_deg='1.5568', a1_deg='0.0000', governor_pitch_deg='1.717')
-TRIM_ROTORS = dict(left=dict(COMMON_PRINTED, thrust_lbf='4520.48', induced_velocity_fps='13.6777'),
-                   right=dict(COMMON_PRINTED, thrust_lbf='4520.47', induced_velocity_fps='13.6776'))
+with TRIM_DATA_PATH.open(encoding='utf-8', newline='') as stream:
+    TRIM_RECORDS = tuple(csv.DictReader(stream))
+
+
+def _printed_values(scope):
+    return {row['field']: row['reported_value'] for row in TRIM_RECORDS
+            if row['scope'] == scope and row['data_status'] == 'reported'}
+
+
+TRIM = _printed_values('aircraft')
+TRIM['body_velocity_fps'] = tuple(TRIM[f'body_{axis}_fps'] for axis in 'uvw')
+TRIM['body_rates_deg_s'] = tuple(TRIM[f'body_{axis}_deg_s'] for axis in 'pqr')
+COMMON_PRINTED = _printed_values('both_rotors')
+TRIM_ROTORS = {side: COMMON_PRINTED | _printed_values(side) for side in ('left', 'right')}
 FT_M = .3048  # International foot.
 LB_KG = .45359237  # International pound.
 LBF_N = LB_KG * 9.80665  # Standard gravity.
@@ -26,10 +31,11 @@ MPS_PER_KNOT = 1852 / 3600
 
 A31_HY_LABEL = 'NASA report GTRS trim reference — not a transition force prediction.'
 A31_HY_CONDITION = (
-    f"{float(TRIM['airspeed_kt']):g} kt | {float(TRIM['nacelle_deg']):g}° nacelle / "
+    f"{float(TRIM['airspeed_kt']):g} kt | {TRIM['calibrated_airspeed_kt']} kt calibrated | "
+    f"{float(TRIM['nacelle_deg']):g}° nacelle / "
     f"{float(TRIM['mast_deg']):g}° mast | {float(TRIM['gross_weight_lb']):,.0f} lb | "
     f"{float(TRIM['altitude_ft']):,.0f} ft | {float(TRIM['rpm']):g} rpm | "
-    f"{TRIM['flap_deg']}° flap | {TRIM['flaperon_deg']}° flaperon"
+    f"{TRIM['flap_deg']}° flap | {TRIM['flaperon_deg']}° flaperon | {TRIM['alpha_deg']}° angle of attack"
 )
 
 
@@ -46,6 +52,7 @@ def _a31_condition_match(row, ground_elevation_m):
         ('MSL altitude', altitude, 'altitude_ft', FT_M, 'ft'),
         ('Flap', row.get('flap_deg'), 'flap_deg', 1, '°'),
         ('Flaperon', row.get('flaperon_deg'), 'flaperon_deg', 1, '°'),
+        ('Angle of attack', row.get('fuselage_alpha_deg'), 'alpha_deg', 1, '°'),
     ]
     for side in ('left', 'right'):
         checks.extend((
@@ -56,9 +63,11 @@ def _a31_condition_match(row, ground_elevation_m):
     differences = []
     for label, actual, key, factor, unit in checks:
         expected = float(TRIM[key])
+        # The printout rounds alpha to three decimal places.
+        tolerance = .0005 if key == 'alpha_deg' else 1e-12
         if not finite(actual):
             differences.append(f'{label} unavailable')
-        elif not math.isclose(actual, expected * factor, rel_tol=1e-12, abs_tol=1e-12):
+        elif not math.isclose(actual, expected * factor, rel_tol=1e-12, abs_tol=tolerance):
             differences.append(f'{label} {actual / factor:.8g} {unit}, reference {expected:g} {unit}')
     return ('condition mismatch', ' | '.join(differences)) if differences else ('condition match', '')
 
@@ -92,49 +101,52 @@ def report_a31_hy_reference(reference=None):
 
 
 def evaluate_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_plane_state_type, calculate_rotor_flow,
-                                lateral_mast_tilt_deg, lateral_mast_tilt_source, *, blade_inputs=None):
-    """Compare independent kinematics and normalization with the finite printed trim case."""
+                                lateral_mast_tilt_deg, lateral_mast_tilt_source, *, blade_inputs=None,
+                                use_report_geometry=False):
+    """Compare A-31 with TMPE at the printed condition using the printed swashplate controls."""
     rpm = float(TRIM['rpm'])
     density = float(TRIM['density_slug_ft3']) * SLUG_FT3_KG_M3
     body_velocity = tuple(float(value) * FT_M for value in TRIM['body_velocity_fps'])
     body_rates = tuple(math.radians(float(value)) for value in TRIM['body_rates_deg_s'])
     mast = float(TRIM['mast_deg'])
     temperature = float(TRIM['outside_temp_c'])
+    radius_source = 'rotor.xml'
+    if use_report_geometry:
+        with TRIM_DATA_PATH.with_name('xv15_hy_blade.csv').open(encoding='utf-8', newline='') as stream:
+            radius = next(row for row in csv.DictReader(stream)
+                          if row['scope'] == 'geometry' and row['field'] == 'rotor_radius')
+        radius_source = f"calculated from {radius['report']}, pp. {radius['printed_page']}"
+        aircraft = SimpleNamespace(rotor_diameter_ft=2 * float(radius['calculated_si_value']) / FT_M)
 
-    def point(side, kinematic_audit):
+    def point(side):
         reference = TRIM_ROTORS[side]
-        values = (tuple(float(reference[key]) * LBF_N for key in ('thrust_lbf', 'h_lbf', 'y_lbf'))
-                  if kinematic_audit is not None else (None, None, None))
-        tip = kinematic_audit.get(f'{side}_in_plane_effective_tip_speed_mps') if kinematic_audit is not None else None
-        state = blade_inputs
-        if tip is not None:
-            source = f'{TRIM_SOURCE}, printed induced velocity divided by effective tip speed'
-            state = (in_plane_state_type(source=source) if state is None else
-                     replace(state, source=f'{state.source} | {source}'))
-            state = replace(state, induced_inflow=float(reference['induced_velocity_fps']) * FT_M / tip)
-        return operating_point_type(rpm, *values, rpm_source=TRIM_SOURCE, t_source=TRIM_SOURCE,
-                                    in_plane_force_source=TRIM_SOURCE, in_plane_state=state)
+        control_source = f'NASA CR-166537, {TRIM_SOURCE}, printed swashplate angles'
+        controls = dict(root_collective_rad=math.radians(float(reference['theta0_deg'])),
+                        lateral_cyclic_mast_rad=math.radians(float(reference['a1_deg'])),
+                        longitudinal_cyclic_mast_rad=math.radians(float(reference['b1_deg'])))
+        state = in_plane_state_type() if blade_inputs is None else blade_inputs
+        control_provenance = tuple((field, control_source) for field in controls)
+        state = replace(state, source=' | '.join(filter(None, (state.source, control_source))),
+                        induced_inflow=None,
+                        report_input_sources=control_provenance + state.report_input_sources, **controls)
+        return operating_point_type(rpm, rpm_source=TRIM_SOURCE, in_plane_state=state)
 
-    def evaluate(kinematic_audit=None):
-        inputs = inputs_type(TRIM_SOURCE, body_velocity_mps=body_velocity, body_rates_rad_s=body_rates,
-                             lateral_mast_tilt_deg=lateral_mast_tilt_deg,
-                             lateral_mast_tilt_source=lateral_mast_tilt_source,
-                             left=point('left', kinematic_audit), right=point('right', kinematic_audit))
-        return calculate_rotor_flow(inputs, aircraft, mast, float(TRIM['pitch_deg']), None, None, density,
-                                    temperature_c=temperature)[1]
-
-    independent = evaluate()
-    reference_fed = evaluate(independent)
+    inputs = inputs_type(TRIM_SOURCE, body_velocity_mps=body_velocity, body_rates_rad_s=body_rates,
+                         lateral_mast_tilt_deg=lateral_mast_tilt_deg,
+                         lateral_mast_tilt_source=lateral_mast_tilt_source,
+                         left=point('left'), right=point('right'))
+    independent = calculate_rotor_flow(inputs, aircraft, mast, float(TRIM['pitch_deg']), None, None, density,
+                                           temperature_c=temperature, in_plane_mode='equation')[1]
     rows = []
 
-    def comparison(side, quantity, printed, calculated, method):
+    def comparison(side, quantity, printed, calculated, method, reason=''):
         rows.append(dict(side=side, quantity=quantity, printed=printed, calculated=calculated,
                          difference=None if calculated is None or printed is None else calculated - float(printed),
-                         method=method))
+                         method=method, reason=reason if calculated is None else ''))
 
     for side, reported in TRIM_ROTORS.items():
         def value(key):
-            return independent[f'{side}_{key}']
+            return independent.get(f'{side}_{key}')
 
         dn = value('in_plane_dn_n')
         shaft_tip = value('rotor_shaft_tip_speed_mps')
@@ -148,42 +160,62 @@ def evaluate_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in
         comparison(side, 'advancing tip speed (ft/s)', reported['tip_speed_fps'],
                    None if advancing_tip is None else advancing_tip / FT_M, 'CR-166536 A-21')
         comparison(side, 'advancing tip Mach', reported['tip_mach'], value('rotor_tip_mach'), 'CR-166536 A-21')
-        comparison(side, 'advance ratio', reported['advance_ratio'], independent[f'mu_{side}'], 'CR-166536 A-20')
-        comparison(side, 'total inflow ratio', reported['total_inflow_ratio'], reference_fed[f'{side}_in_plane_total_inflow'],
-                   'axial ratio plus printed induced speed / effective tip speed')
+        comparison(side, 'advance ratio', reported['advance_ratio'], independent[f'mu_{side}'], 'CR-166536 A-20',
+                   value('advance_ratio_reason'))
+        lambda_zero = value('in_plane_lambda_zero')
+        tip = value('in_plane_effective_tip_speed_mps')
+        induced_fps = float(reported['induced_velocity_fps'])
+        replayed_total = None if lambda_zero is None or not tip else lambda_zero + induced_fps * FT_M / tip
+        comparison(side, 'total inflow ratio', reported['total_inflow_ratio'], replayed_total,
+                   'replay using printed induced speed', value('in_plane_lambda_zero_reason'))
+        induced = value('in_plane_induced_velocity_mps')
+        inflow_reason = value('in_plane_induced_convergence_reason')
+        comparison(side, 'iterated induced speed (ft/s)', reported['induced_velocity_fps'],
+                   None if induced is None else induced / FT_M, 'Fig. A1-3', inflow_reason)
+        comparison(side, 'iterated total inflow ratio', reported['total_inflow_ratio'],
+                   value('in_plane_total_inflow'), 'A-25 with iterated induced inflow', inflow_reason)
         comparison(side, 'axial thrust (lbf)', reported['thrust_lbf'],
                    None if dn is None else float(reported['ct']) * dn / LBF_N, 'printed CT × calculated DN')
         for force in ('h', 'y'):
             calculated = value(f'nasa_rotor_{force}_n')
+            blockers = value(f'nasa_rotor_{force}_first_blockers')
             comparison(side, f'mast {force.upper()} (lbf)', reported[f'{force}_lbf'],
-                       None if calculated is None else calculated / LBF_N, 'independent force law')
-        comparison(side, 'CT', reported['ct'], reference_fed[f'{side}_in_plane_cr166536_ct'], 'printed thrust / DN')
-        comparison(side, 'blade CD', reported['cd'], reference_fed[f'{side}_in_plane_blade_cd'],
-                   'A-22 with GTRS input deck and printed thrust')
-        coning = reference_fed[f'{side}_in_plane_derived_coning_rad']
+                       None if calculated is None else calculated / LBF_N, 'CR-166536 A-30–A-31',
+                       blockers or value(f'nasa_rotor_{force}_n_reason'))
+        comparison(side, 'CT', reported['ct'], None if dn is None else float(reported['thrust_lbf']) * LBF_N / dn,
+                   'replay using printed thrust / DN')
+        comparison(side, 'blade CD', reported['cd'], value('in_plane_blade_cd'),
+                   'CR-166536 A-22', value('in_plane_blade_cd_reason'))
+        coning = value('in_plane_derived_coning_rad')
         comparison(side, 'operating coning (deg)', reported['coning_deg'], None if coning is None else math.degrees(coning),
-                   'A-22 with GTRS input deck and printed thrust')
+                   'CR-166536 A-22', value('in_plane_derived_coning_rad_reason'))
         cp = None if None in (dn, shaft_tip) else float(reported['power_shp']) * 550 * FT_M * LBF_N / (dn * shaft_tip)
         comparison(side, 'CP', reported['cp'], cp, 'printed shaft power / (DN × shaft tip speed)')
         omega = value('rotor_omega_rad_s')
         torque = None if omega is None else float(reported['power_shp']) * 550 / omega
         comparison(side, 'shaft torque (ft·lbf)', reported['torque_ft_lbf'], torque, 'printed shaft power / shaft Ω')
-        comparison(side, 'C_RF', None, reference_fed[f'c_rf_{side}'], 'A-38 using printed T, H, Y')
-    return dict(density_kg_m3=density, radius_m=independent['rotor_radius_m'], rows=rows)
+        replayed_crf = (None if dn is None else
+                        math.hypot(*(float(reported[key]) * LBF_N for key in ('thrust_lbf', 'h_lbf', 'y_lbf'))) / dn)
+        comparison(side, 'C_RF', None, replayed_crf, 'A-38 replay using printed T, H, Y')
+    return dict(density_kg_m3=density, radius_m=independent['rotor_radius_m'], radius_source=radius_source, rows=rows)
 
 
 def report_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_plane_state_type, calculate_rotor_flow,
-                               lateral_mast_tilt_deg, lateral_mast_tilt_source, *, blade_inputs=None):
+                               lateral_mast_tilt_deg, lateral_mast_tilt_source, *, blade_inputs=None,
+                               use_report_geometry=False):
     result = evaluate_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_plane_state_type, calculate_rotor_flow,
-                                         lateral_mast_tilt_deg, lateral_mast_tilt_source, blade_inputs=blade_inputs)
+                                         lateral_mast_tilt_deg, lateral_mast_tilt_source, blade_inputs=blade_inputs,
+                                         use_report_geometry=use_report_geometry)
     print(f'XV-15 TRIM BENCHMARK — {TRIM_SOURCE}')
     print(A31_HY_LABEL)
     print(A31_HY_CONDITION)
     print(f"Density {result['density_kg_m3']:.6f} kg/m³ from {TRIM['density_slug_ft3']} slug/ft³. "
-          'Speed of sound uses the printed outside air temperature of 15.00°C.')
+          f"Speed of sound uses the printed outside air temperature of {TRIM['outside_temp_c']}°C.")
     radius = '' if result['radius_m'] is None else f"{result['radius_m']:.6g} m"
-    print(f'Rotor radius from rotor.xml — {radius or "UNAVAILABLE"} | Lateral mast cant {lateral_mast_tilt_deg:g}°')
-    print('The ambient temperature column prints 288.16 with a DEG-R label. The unit label is unresolved.')
+    cant = 'UNRESOLVED' if lateral_mast_tilt_deg is None else f'{lateral_mast_tilt_deg:g}°'
+    print(f"Rotor radius {radius or 'UNRESOLVED'} ({result['radius_source']}) | Lateral mast cant {cant}")
+    print(f"The ambient temperature column prints {TRIM['ambient_temp_printed_deg_r']} with a DEG-R label. "
+          'The temperature scale is unresolved.')
     print('H/Y references use each rotor’s local mast axes. Thrust, power, and coefficients are per rotor.')
     print(f"{'Rotor':<6} {'Quantity':<27} {'Printed':>11} {'TMPE':>13} {'Delta':>13}  Method")
     for row in result['rows']:
@@ -192,7 +224,8 @@ def report_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_p
         delta = '' if row['difference'] is None else format(row['difference'], '+.5g')
         method = row['method']
         if row['calculated'] is None:
-            method += ' (UNAVAILABLE)'
+            method += ' (UNRESOLVED)'
+            if row['reason']:
+                method += ' | ' + row['reason']
         print(f"{row['side']:<6} {row['quantity']:<27} {printed:>11} {calculated:>13} {delta:>13}  {method}")
-    print('Independent H/Y require the CR-166536 A-30 H-bar coefficient C₁R/L and matched blade and rotor-flow inputs.')
     print('SOFTWARE COMPARISON — UNVALIDATED: GTRS trim values are reference/benchmark diagnostics; no flight validation is claimed.')

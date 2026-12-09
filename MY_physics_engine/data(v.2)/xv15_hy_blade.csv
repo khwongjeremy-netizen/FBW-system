@@ -1,0 +1,32 @@
+scope,field,report_symbol,reported_value,reported_unit,report,printed_page,data_status,calculated_si_value,si_unit,notes
+blade,blade_drag_delta0,δ0,0.015,1,NASA CR-166537,18,reported,,,Base profile-drag coefficient.
+blade,blade_drag_delta1_per_rad,δ1,-0.068,1/rad,NASA CR-166537,18,reported,,,Units given in CR-166536 A-9.
+blade,blade_drag_delta2_per_rad2,δ2,0.81,1/rad²,NASA CR-166537,18,reported,,,Units given in CR-166536 A-9.
+blade,cdalph,CDALPHA,0.0100,1,NASA CR-166537,A-31,reported,,,CDALPH in CR-166536 A-9 and A-22.
+blade,cdlim,CDLIM,0.85000,1,NASA CR-166537,A-31,reported,,,Positive printed threshold. The same trim lists CDRISE=-0.00750 before the zero floor.
+blade,cdmach,CDMACH,0.3500,1,NASA CR-166537,A-31,reported,,,Lower limit of the Mach term.
+blade,cdfact,CDFACT,0.2000,1,NASA CR-166537,A-31,reported,,,Drag rise scale.
+blade,cdmax,CDMAX,,1,NASA CR-166536,A-9 and A-22,UNRESOLVED,,,Maximum corrected rotor drag coefficient. XV-15 input unverified.
+blade,tip_loss_factor,B,0.97,1,NASA CR-166537,20,reported,,,GTRS value used. The report separately discusses an alternative of 0.953.
+blade,tw34_rad,TW34,34.525,deg,NASA CR-166536,A-22,reported,0.6025749242510422,rad,Positive magnitude of twist at 75 percent radius as used by the flapping equations.
+blade,twist_hub_to_tip,tip minus hub,-40.9,deg,NASA CR-166537,18,reported,-0.7138396640656807,rad,Total twist alone does not establish the segment profile.
+blade,root_cutout_example,Rc/R,0.10,1,NASA CR-166537,19,reported,,,Assumption specific to the profile-power estimate on this page. Aerodynamic integration cutout unverified.
+blade,blade_lift_a0,a0,,1/rad,NASA CR-166536,A-9 and A-20,UNRESOLVED,,,Lift-polynomial input. Distinct from operating coning a0R/L.
+blade,blade_lift_a1,a1,,1/μ,NASA CR-166536,A-9 and A-20,UNRESOLVED,,,Lift-polynomial input.
+blade,blade_lift_a2,a2,,1/μ²,NASA CR-166536,A-9 and A-20,UNRESOLVED,,,Lift-polynomial input.
+blade,twist_station_count,m,,1,NASA CR-166536,A-8 and A-15,UNRESOLVED,,,Number of geometric segments.
+blade,twist_stations,Xm and θm,,1 and deg,NASA CR-166536,A-8 and A-14–A-15,UNRESOLVED,,,Radial stations and their pitch angles required for the segment integrals.
+blade,twist_active_segments,l,,1,NASA CR-166536,A-15,UNRESOLVED,,,Aerodynamic segments through the blade-root cutout.
+blade,rotor_center_pitch,θR,,deg,NASA CR-166536,A-15,UNRESOLVED,,,Reference for the station pitch angles in the twist integration.
+blade,zero_lift_angle,αOL,,deg,NASA CR-166536,A-9 and A-15,UNRESOLVED,,,Applied to the center pitch reference in the twist integration.
+geometry,rotor_radius,R,,,NASA CR-166537 and NASA CR-166536,A-31 and A-21,calculated,3.809998528769103,m,Inverted the advancing-tip-speed equation at 902.1 ft/s and 80.00 kt with 15 deg mast and 589 rpm. Approximately 12.50 ft at the trim print precision.
+geometry,blade_tip_chord,ct,,,NASA CR-166537 and NASA CR-166536,20 and A-21,calculated,0.3581398617042957,m,Inverted the alternative tip-loss estimate 0.953 with the calculated trim radius. Approximately 14.1 in at the printed precision. This is the blade tip chord.
+geometry,blade_chord,cb,,in,NASA CR-166536,A-8 and A-16,UNRESOLVED,,,Blade chord used in the solidity equation. Do not substitute the inferred tip chord.
+geometry,blade_count,nb,,1,NASA CR-166536,A-8 and A-16,UNRESOLVED,,,Rotor blade count used in solidity and rotor force scaling.
+geometry,pitch_flap_coupling,δ3,,deg,NASA CR-166536,A-8 and A-16,UNRESOLVED,,,Signed XV-15 pitch-flap coupling input unverified.
+geometry,mast_cant,φm,,deg,NASA CR-166536,A-8 and A-18–A-19,UNRESOLVED,,,Lateral mast-tilt input unverified.
+geometry,precone_rad,ā0,,deg,NASA CR-166536,A-9 and A-22,UNRESOLVED,,,Geometric precone input is distinct from operating coning a0R/L.
+geometry,blade_flapping_inertia_kg_m2,Ib,,slug·ft²,NASA CR-166536,A-8 and A-22,UNRESOLVED,,,Required by the coning and dynamic flapping relationships.
+geometry,coning_hub_spring_nm_per_rad,KHUB,,ft·lbf/deg,NASA CR-166536,A-8 and A-22,UNRESOLVED,,,Printed model input units retained. Numerical value and consistent operating normalization unverified.
+geometry,flapping_spring,KH,,ft·lbf/deg,NASA CR-166536,A-8 and A-26,UNRESOLVED,,,Required by the flapping matrix.
+forces,h_inflow_c1_per_rotor,C1R/L,,1,NASA CR-166536,A-30,UNRESOLVED,,,Indexed A-30 identifies C1R with C1L for the left rotor. Numerical definition unavailable and printed scan not independently verified.

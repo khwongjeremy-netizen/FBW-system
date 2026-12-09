@@ -42,6 +42,10 @@ calculate_airframe_loads = runpy.run_path(str(PROJECT_DIR / 'xv15_airframe.py'))
 XV15_TRIM_PITCH = runpy.run_path(str(PROJECT_DIR / 'xv15_transition_trim_pitch.py'))
 XV15_TRIM_BENCHMARK = runpy.run_path(str(PROJECT_DIR / 'xv15_trim_benchmark.py'))
 XV15_HY_INPUTS = runpy.run_path(str(PROJECT_DIR / 'xv15_hy_inputs.py'))
+XV15_HY_BLADE = runpy.run_path(str(PROJECT_DIR / 'xv15_hy_blade.py'))
+XV15_HY_INFLOW = runpy.run_path(str(PROJECT_DIR / 'xv15_hy_inflow.py'))
+calculate_xv15_induced_inflow = XV15_HY_INFLOW['calculate_xv15_induced_inflow']
+rotor_input_number = XV15_HY_INFLOW['rotor_input_number']
 G = 9.80665
 ROTOR_DIAMETER_XML_PATH = 'proprotor_and_drive_system/rotor_diameter'
 HOVER_RPM_XML_PATH = "proprotor_and_drive_system/design_rotor_speed[@mode='hover']"
@@ -1254,6 +1258,7 @@ class XV15InPlaneState:
     profile_drag_factor: float | None = None
     induced_inflow: float | None = None
     inflow_distribution: float | None = None
+    inflow_distribution_coefficients: tuple | None = None
     coning_rad: float | None = None
     longitudinal_flap_rad: float | None = None
     lateral_flap_rad: float | None = None
@@ -1264,6 +1269,9 @@ class XV15InPlaneState:
     blade_lift_a1: float | None = None
     blade_lift_a2: float | None = None
     root_collective_rad: float | None = None
+    twist_stations: tuple | None = None
+    rotor_center_pitch_rad: float | None = None
+    zero_lift_angle_rad: float | None = None
     twist_terms_n0: tuple | None = None
     twist_terms_n1: tuple | None = None
     twist_terms_n2: tuple | None = None
@@ -1278,12 +1286,15 @@ class XV15InPlaneState:
     cdfact: float | None = None
     blade_flapping_inertia_kg_m2: float | None = None
     coning_hub_spring_nm_per_rad: float | None = None
+    flapping_spring_nm_per_rad: float | None = None
     precone_rad: float | None = None
+    tw34_rad: float | None = None
     tip_loss_factor: float | None = None
     ground_effect_factor: float | None = None
     washout: float | None = None
     side_by_side_factor: float | None = None
     tandem_factor: float | None = None
+    hub_height_agl_m: float | None = None
     # A-22 wind-mast flapping matrices (row-major), forcing, and prior a-bar1/b-bar1 in SI.
     flapping_c_matrix: tuple | None = None
     flapping_a_matrix: tuple | None = None
@@ -1293,6 +1304,7 @@ class XV15InPlaneState:
     h_inflow_c1_per_rotor: float | None = None
     reference_assumed_fields: tuple = ()
     reference_input_source: str = ''
+    report_input_sources: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -1372,6 +1384,7 @@ class XV15RotorInputs:
     body_rate_mode: str | None = None
     body_rates_source: str = ''
     illustrative_hub_offsets: bool = False
+    report_geometry_unresolved: str = ''
 
 
 ILLUSTRATIVE_ROTOR_FLOW = 'ILLUSTRATIVE / UNVALIDATED'
@@ -1413,8 +1426,8 @@ HUB_GEOMETRY_NEEDED = (
 WIND_MAST_AZIMUTH_SOURCE = 'NASA CR-166536 pp. A-17–A-20, atan2(V_HM, U_HM) in the local rotor frame'
 WIND_MAST_FORCE_SOURCE = 'NASA CR-166536 pp. A-30–A-31, Section 9'
 MAST_FORCE_ROTATION_SOURCE = 'NASA CR-166536 p. A-31, Section 10'
-H_BAR_BLOCKER = ('Requires a sourced definition and per-rotor operating values for the H-bar inflow '
-                 'coefficient C₁R/L (NASA CR-166536 p. A-30, Section 9)')
+H_BAR_BLOCKER = ('UNRESOLVED: definition and operating value of the H-bar inflow coefficient C₁R/L '
+                 '(NASA CR-166536 p. A-30, Section 9)')
 IN_PLANE_STATE_FIELDS = (
     ('lift_slope_per_rad', 'effective blade lift slope a', 'p. A-20'),
     ('cs0', 'blade-pitch constant CS0', 'p. A-21'),
@@ -1650,24 +1663,16 @@ def skipped_transition_rotor_audit():
 
 
 def xv15_gtrs_blade_inputs(aircraft):
-    """Use the XV-15 GTRS deck only with its documented rotor geometry."""
+    """Load two-report defaults for the project's nominal XV-15 rotor."""
     geometry = (aircraft.rotor_diameter_ft, aircraft.rotor_blades_per_hub, aircraft.blade_chord_ft,
                 aircraft.rotor_delta3_deg, aircraft.rotor_precone_deg)
     expected = (25, 3, 14 / 12, -15, 2.5)
     if not all(value is not None and math.isclose(value, nominal, rel_tol=1e-12)
                for value, nominal in zip(geometry, expected)):
         return None
-    ft_lbf_to_nm = 0.3048 * LB_TO_KG * G
-    return XV15InPlaneState(
-        source=('NASA CR-166535 Appendix I pp. I-2–I-4, XV-15 three-blade GTRS input deck; '
-                'a2 and KHUB convention cross-checked against CR-166537 A-31 and CR-166535 Fig. 4-4'),
-        blade_lift_a0=4.95, blade_lift_a1=8, blade_lift_a2=30,  # A-20 subtracts the quadratic magnitude.
-        blade_drag_delta0=0.015, blade_drag_delta1_per_rad=-0.068, blade_drag_delta2_per_rad2=0.81,
-        cdmax=0.11, cdalph=0.01, cdlim=0.85, cdmach=0.35, cdfact=0.2,
-        blade_flapping_inertia_kg_m2=102.5 * ft_lbf_to_nm,  # slug·ft² = ft·lbf·s².
-        coning_hub_spring_nm_per_rad=180000.0 * ft_lbf_to_nm,
-        tip_loss_factor=0.97,
-    )
+    values, provenance = XV15_HY_BLADE['xv15_hy_blade_inputs']()
+    return XV15InPlaneState(source='NASA CR-166536 and CR-166537 XV-15 rotor inputs',
+                            report_input_sources=provenance, **values)
 
 
 def transition_rotor_inputs(state, aircraft, *, illustrative=False, takeoff=None, environment=None,
@@ -1721,6 +1726,8 @@ def transition_rotor_inputs(state, aircraft, *, illustrative=False, takeoff=None
         left=operating_point('left', state.left_proprotor_thrust_n),
         right=operating_point('right', state.right_proprotor_thrust_n),
         assumptions=assumptions, planar_kinematics=planar and body_velocity_mode == 'calculate',
+        report_geometry_unresolved=('UNRESOLVED two-report geometry: blade count, reference chord, lateral mast cant '
+                                    'and signed pitch-flap coupling (CR-166536 pp. A-8, A-16–A-19).'),
     )
     return transition_rotor_rate_inputs(inputs, state)
 
@@ -1793,18 +1800,6 @@ def apply_phase2_hy_reference(reference, rotor_inputs, state, environment, mast_
     return replace(rotor_inputs, **selected_rotors), audit
 
 
-def rotor_input_number(value, *, positive=False):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        finite = math.isfinite(value)
-    except OverflowError:
-        return None
-    if not finite:
-        return None
-    return None if positive and value <= 0 else value
-
-
 def rotor_solidity(blades, chord_m, radius_m):
     """Geometric solidity, CR-166536 p. A-16."""
     blades, chord_m, radius_m = (rotor_input_number(v, positive=True) for v in (blades, chord_m, radius_m))
@@ -1824,13 +1819,16 @@ def speed_of_sound_mps(temperature_c):
 def in_plane_input_provenance(state, field):
     if field in state.reference_assumed_fields:
         return ASSUMED_REFERENCE_INPUT, state.reference_input_source
+    for input_field, input_source in state.report_input_sources:
+        if field == input_field:
+            return 'NASA-SOURCED', input_source
     status = 'PROVIDED / ASSUMPTIONS' if state.assumptions else 'PROVIDED'
     return status, state.source.strip() if isinstance(state.source, str) else ''
 
 
 def calculate_xv15_blade_performance(state, *, mu, tip_mach, mast_angle_deg, density, radius, tip_speed,
                                     solidity, blade_count, thrust_n, omega_effective, precone_rad,
-                                    precone_source, reference_assumed=False):
+                                    precone_source, reference_assumed=False, omega_shaft=None):
     """Evaluate the A-20–A-22 operating values in SI from sourced inputs."""
     state = state if state is not None else XV15InPlaneState()
     source = state.source.strip() if isinstance(state.source, str) else ''
@@ -1925,13 +1923,31 @@ def calculate_xv15_blade_performance(state, *, mu, tip_mach, mast_angle_deg, den
                         lambda coefficient, sigma, slope: 7 * coefficient / (sigma * slope))
 
     theta = supplied('root_collective_rad', state.root_collective_rad, 'rad', 'pp. A-7, A-21')
+    center = supplied('rotor_center_pitch_rad', state.rotor_center_pitch_rad, 'rad', 'p. A-15')
+    zero_lift = supplied('zero_lift_angle_rad', state.zero_lift_angle_rad, 'rad', 'pp. A-9, A-15')
+    calculated_twist = {}
+    twist_reason = 'UNRESOLVED: requires radial twist stations, rotor-center pitch and blade zero-lift angle'
+    if source and state.twist_stations is not None and None not in (center, zero_lift):
+        try:
+            calculated_twist = XV15_HY_BLADE['calculate_blade_twist_terms'](state.twist_stations, center, zero_lift)
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            twist_reason = str(exc)
     for n in range(4):
-        terms = getattr(state, f'twist_terms_n{n}')
+        field = f'twist_terms_n{n}'
+        terms = getattr(state, field)
         if not isinstance(terms, (tuple, list)) or len(terms) != 4:
-            terms = (None,) * 4
-        twist_inputs = tuple((f'TW{index}_{n}', supplied(f'tw{index}_{n}', value, '1', 'pp. A-14–A-15',
-                                                       state_field=f'twist_terms_n{n}'))
-                             for index, value in enumerate(terms, 1))
+            terms = calculated_twist.get(field, (None,) * 4)
+            status, twist_source = in_plane_input_provenance(state, 'twist_stations')
+            twist_inputs = tuple(
+                (f'TW{index}_{n}', record(f'tw{index}_{n}', rotor_input_number(value), '1',
+                                         'NASA CR-166536 pp. A-14–A-15' + (f' | {twist_source}' if twist_source else ''),
+                                         reason=twist_reason,
+                                         status=ASSUMED_REFERENCE_CALCULATION if status == ASSUMED_REFERENCE_INPUT else 'CALCULATED'))
+                for index, value in enumerate(terms, 1))
+        else:
+            twist_inputs = tuple((f'TW{index}_{n}', supplied(f'tw{index}_{n}', value, '1', 'pp. A-14–A-15',
+                                                           state_field=field))
+                                 for index, value in enumerate(terms, 1))
         pitch_inputs = (*twist_inputs, ('root collective theta_0', theta))
         # A-21: compute CSn and CCn from the four twist-integral terms and root pitch.
         cs = calculate(f'derived_cs{n}', '1', 'p. A-21, blade-pitch constant CSn', pitch_inputs,
@@ -1957,8 +1973,8 @@ def calculate_xv15_blade_performance(state, *, mu, tip_mach, mast_angle_deg, den
     )
 
     def blade_drag(delta0, delta1, delta2, cdmax, cdalph, cdlim, cdmach, cdfact, alpha, mach):
-        # The A-22 onset term is negative for positive deck CDLIM. The CR-166535
-        # Fig. 4-4 trim output verifies this sign with its signed CDRISE value.
+        # Use CDLIM as a positive onset Mach. The negative CDRISE at the
+        # CR-166537 A-31 trim point distinguishes subtraction from addition.
         correction = cdalph * alpha + cdfact * (max(mach, cdmach) - cdlim)
         correction = rotor_input_number(correction)
         if correction is not None:
@@ -1986,13 +2002,13 @@ def calculate_xv15_blade_performance(state, *, mu, tip_mach, mast_angle_deg, den
         precone = rotor_input_number(precone_rad) if precone_source else None
         record('precone_rad', precone, 'rad', precone_source or 'NASA CR-166536 pp. A-9, A-22',
                'Requires a sourced precone angle', 'XML-SOURCED')
-    record('tw34_rad', math.radians(34.525), 'rad',
-           'NASA CR-166536 p. A-22, XV-15 TW34 34.525 deg converted to rad', status='NASA-SOURCED')
-    # A-22: coning uses effective (primed) rotor speed and the coning spring K_HUB.
+    supplied('tw34_rad', state.tw34_rad, 'rad', 'p. A-22')
+    # A-22 uses rotor shaft angular speed and the coning spring K_HUB.
+    coning_omega = rotor_input_number(omega_shaft, positive=True) if omega_shaft is not None else omega_effective
     coning = calculate('derived_coning_rad', 'rad', 'p. A-22, operating coning a_0',
                        (('rotor radius R', radius), ('axial thrust T', thrust_n), ('blade count n_b', blade_count),
                         ('blade flapping inertia I_b', inertia), ('coning hub spring K_HUB', spring),
-                        ('precone angle', precone), ('effective angular speed Omega prime', omega_effective)),
+                        ('precone angle', precone), ('shaft angular speed Omega', coning_omega)),
                        lambda r, thrust, blades, ib, khub, pre, omega: (
                            (.75 * r * (thrust / blades) + khub * pre) / (ib * omega * omega + khub)))
     select('coning_rad', coning)
@@ -2033,7 +2049,7 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
         from_state = source and value is not None
         values[key] = value if from_state else derived.get(key)
         reason = label if value is None else f'source for {label}'
-        if key != 'induced_inflow' or 'in_plane_induced_inflow' not in audit:
+        if (from_state and key != 'induced_inflow') or f'in_plane_{key}' not in audit:
             status, input_source = in_plane_input_provenance(state, key)
             record(f'in_plane_{key}', values[key], f'NASA CR-166536 {page}', input_source=input_source,
                    status=status if from_state else force_status,
@@ -2095,6 +2111,8 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
     record('in_plane_h_lambda_coefficient', h_coefficient, h_equation,
            status=ILLUSTRATIVE_CALCULATION if uses_candidate else coefficient_status,
            input_source=source if uses_candidate else coefficient_source, reason=H_BAR_BLOCKER)
+    if h_coefficient is None:
+        audit['in_plane_h_lambda_coefficient_status'] = 'UNRESOLVED'
     record('in_plane_h_lambda_coefficient_candidate', candidate, h_equation,
            status=ILLUSTRATIVE_CALCULATION if uses_candidate else 'UNVERIFIED / NOT USED', input_source=source)
     audit['in_plane_h_lambda_coefficient_candidate_reason'] = (
@@ -2212,60 +2230,30 @@ def illustrative_rotor_status(status):
     return isinstance(status, str) and ('ASSUMED' in status or 'ILLUSTRATIVE' in status)
 
 
-def calculate_xv15_induced_inflow(*, thrust_n, dn_n, mu, lambda_zero, tip_loss_factor,
-                                 ground_effect_factor, washout, side_by_side_factor, tandem_factor):
-    """Prior Fig. A1-3 transcription retained for software comparisons only."""
-    inputs = ((thrust_n, 'T'), (dn_n, 'DN'), (mu, 'μ'), (lambda_zero, 'λ₀'),
-              (tip_loss_factor, 'B'), (ground_effect_factor, 'G'), (washout, 'WASHOUT'),
-              (side_by_side_factor, 'X_SS'), (tandem_factor, 'X_SF'))
-    missing = [label for value, label in inputs if rotor_input_number(value) is None]
-    if missing:
-        return None, None, 'UNAVAILABLE', 'Missing or invalid: ' + ', '.join(missing)
-    if thrust_n < 0 or dn_n <= 0 or mu < 0 or tip_loss_factor <= 0:
-        return None, None, 'UNAVAILABLE', 'Requires nonnegative T and μ, positive DN and positive B'
-    scale = rotor_input_number(2 * tip_loss_factor * tip_loss_factor * dn_n, positive=True)
-    q3 = rotor_input_number(thrust_n / scale) if scale is not None else None
-    q5_denominator = rotor_input_number(q3 + 8 * mu * mu, positive=True) if q3 is not None else None
-    if q5_denominator is None:
-        return None, None, 'UNAVAILABLE', 'Fig. A1-3 initialization has no finite Q3 and positive Q5 denominator'
-    root_q3 = math.sqrt(q3)
-    q5 = .6 * q3 * (root_q3 / q5_denominator)
-    total = lambda_zero + q3 * root_q3  # Fig. A1-3 initialization box for the inner loop.
-    numerator = q3 * (1 - (1 - ground_effect_factor) * washout) * (1 + side_by_side_factor + tandem_factor)
-
-    # The printed flowchart tests convergence while I <= 20 and exits after I exceeds 20.
-    for count in range(1, 22):
-        total_squared = total * total
-        correction_denominator = rotor_input_number(q3 + 8 * total_squared, positive=True)
-        if correction_denominator is None:
-            return None, count, 'UNAVAILABLE', 'Fig. A1-3 has a singular or nonfinite wake-correction denominator'
-        correction = q5 * ((q3 + (8 / 3) * total * abs(total)) / correction_denominator)
-        denominator = rotor_input_number(math.hypot(mu, math.sqrt(.866) * total) + correction, positive=True)
-        if denominator is None:
-            return None, count, 'UNAVAILABLE', 'Fig. A1-3 requires a finite positive inflow denominator'
-        q1 = lambda_zero + numerator / denominator
-        induced = rotor_input_number(q1 - lambda_zero)
-        total = .7 * q1 + .3 * total
-        if induced is None or not math.isfinite(total):
-            return None, count, 'UNAVAILABLE', 'Fig. A1-3 produced nonfinite inflow'
-        if count <= 20 and abs(q1 - total) <= .001 * abs(induced) + .0001:
-            return induced, count, 'CONVERGED', ''
-    return None, count, 'NOT CONVERGED', 'Fig. A1-3 iteration limit exceeded'
-
-
-def resolve_xv15_induced_inflow(state, audit, *, thrust, mu, lambda_zero, reference_assumed=False):
+def resolve_xv15_induced_inflow(state, audit, *, thrust, mu, lambda_zero, reference_assumed=False,
+                                report_equation=False, corrections=None, correction_reasons=None):
     equation = 'NASA CR-166536 Fig. A1-3, p. A-24, induced inflow for supplied thrust'
+    if report_equation:
+        equation += ' | p. 13 induced-velocity denominator'
     source = state.source.strip() if isinstance(state.source, str) else ''
     missing = [label for value, label in ((thrust, 'T'), (audit['in_plane_dn_n'], 'DN'),
                                          (mu, 'μ'), (lambda_zero, 'λ₀')) if value is None]
+    corrections, correction_reasons = corrections or {}, correction_reasons or {}
+    factor_values = {}
     for key, symbol in (('tip_loss_factor', 'B'), ('ground_effect_factor', 'G'), ('washout', 'WASHOUT'),
                         ('side_by_side_factor', 'X_SS'), ('tandem_factor', 'X_SF')):
         value = rotor_input_number(getattr(state, key), positive=key == 'tip_loss_factor') if source else None
-        if value is None:
-            missing.append(symbol)
         factor_status, factor_source = in_plane_input_provenance(state, key)
+        if value is None and key != 'tip_loss_factor':
+            value = corrections.get(key)
+            factor_status = ASSUMED_REFERENCE_CALCULATION if reference_assumed else 'CALCULATED'
+            factor_source = 'NASA CR-166536 p. 14 and Fig. A1-2, p. A-23 | CR-166537 p. 16'
+        factor_values[key] = value
+        if value is None and not (report_equation and key == 'washout' and factor_values['ground_effect_factor'] == 1):
+            missing.append(symbol)
         audit_rotor_value(audit, f'in_plane_{key}', value, '1', f'{equation} | {factor_source}' if factor_source else equation,
-                          status=factor_status, reason='' if value is not None else f'Sourced {symbol} required')
+                          status=factor_status, reason='' if value is not None else
+                          correction_reasons.get(key) or f'UNRESOLVED: sourced {symbol} required')
     supplied = rotor_input_number(state.induced_inflow) if source else None
     if supplied is not None:
         input_status, input_source = in_plane_input_provenance(state, 'induced_inflow')
@@ -2282,25 +2270,17 @@ def resolve_xv15_induced_inflow(state, audit, *, thrust, mu, lambda_zero, refere
         return
 
     if missing:
-        reason = ('Missing or invalid: ' + ', '.join(missing) +
-                  '. Supply the complete sourced factor set before enabling iteration.')
+        reason = 'UNRESOLVED. Missing or invalid: ' + ', '.join(missing)
+        audit_rotor_value(audit, 'in_plane_induced_inflow', None, '1', equation, reason=reason)
         audit_rotor_value(audit, 'in_plane_induced_iteration_count', None, '1', equation, reason=reason)
         audit['in_plane_induced_convergence_status'] = 'UNAVAILABLE'
         audit['in_plane_induced_convergence_source'] = equation
         audit['in_plane_induced_convergence_reason'] = reason
         return
 
-    factor_values = {
-        key: rotor_input_number(getattr(state, key), positive=key == 'tip_loss_factor')
-        for key in ('tip_loss_factor', 'ground_effect_factor', 'washout', 'side_by_side_factor', 'tandem_factor')
-    }
     inflow, iterations, status, reason = calculate_xv15_induced_inflow(
         thrust_n=thrust, dn_n=audit.get('in_plane_dn_n'), mu=mu, lambda_zero=lambda_zero,
-        tip_loss_factor=factor_values['tip_loss_factor'],
-        ground_effect_factor=factor_values['ground_effect_factor'],
-        washout=factor_values['washout'],
-        side_by_side_factor=factor_values['side_by_side_factor'],
-        tandem_factor=factor_values['tandem_factor'])
+        report_equation=report_equation, **factor_values)
     if inflow is not None and reference_assumed:
         status += ' / ASSUMED REFERENCE INPUTS'
     audit_rotor_value(audit, 'in_plane_induced_inflow', inflow, '1', equation,
@@ -2312,40 +2292,88 @@ def resolve_xv15_induced_inflow(state, audit, *, thrust, mu, lambda_zero, refere
     audit['in_plane_induced_convergence_reason'] = reason
 
 
-def resolve_xv15_flapping(state, derived, audit, *, force_status):
+def calculate_xv15_flapping_a_matrix(state, derived, *, radius, q6, mu, lambda_zero, delta3_tan):
+    """Build the A-26 wind-mast stiffness matrix in N·m/rad."""
+    theta, tw34, spring = map(rotor_input_number, (state.root_collective_rad, state.tw34_rad,
+                                                    state.flapping_spring_nm_per_rad))
+    coning = rotor_input_number(state.coning_rad)
+    coning = derived.get('coning_rad') if coning is None else coning
+    induced = derived.get('induced_inflow')
+    distribution = rotor_input_number(state.inflow_distribution)
+    distribution = derived.get('inflow_distribution') if distribution is None else distribution
+    if not state.source or None in (radius, q6, mu, lambda_zero, delta3_tan, theta, tw34, spring,
+                                   coning, induced, distribution):
+        return None
+    sin_pitch, cos_pitch = math.sin(theta - tw34), math.cos(theta - tw34)
+    moment_scale = radius * q6
+    inflow_term = (lambda_zero + induced) / 6 * sin_pitch
+    skew_term = mu / 18 * (coning * mu + distribution * induced) * sin_pitch
+    long_term = (1 / 8 + mu * mu / 18) * cos_pitch
+    lat_term = (1 / 8 + mu * mu / 6) * cos_pitch
+    return (
+        moment_scale * delta3_tan * (inflow_term + long_term) + spring,
+        moment_scale * (long_term + skew_term * delta3_tan),
+        moment_scale * ((-1 / 8 + mu * mu / 18) * cos_pitch + skew_term * delta3_tan),
+        moment_scale * delta3_tan * (inflow_term + lat_term) + spring,
+    )
+
+
+def resolve_xv15_flapping(state, derived, audit, *, force_status, xi=None, a_matrix=None):
     equation = 'NASA CR-166536 pp. A-22, A-26–A-28, C x_dot + A x = B in wind-mast axes'
     source = state.source.strip() if isinstance(state.source, str) else ''
-    supplied_status = 'PROVIDED / ASSUMPTIONS' if state.assumptions else 'PROVIDED'
     missing = []
 
-    def supplied(key, value, units, *, positive=False):
+    def supplied(key, value, units, *, positive=False, state_field=None):
         value = rotor_input_number(value, positive=positive) if source else None
         if value is None:
             missing.append(key)
-        audit_rotor_value(audit, f'in_plane_{key}', value, units, f'{equation} | {source}' if source else equation,
-                          status=supplied_status, reason='' if value is not None else f'Sourced {key} required')
+        status, input_source = in_plane_input_provenance(state, state_field or key)
+        audit_rotor_value(audit, f'in_plane_{key}', value, units,
+                          f'{equation} | {input_source}' if input_source else equation,
+                          status=status, reason='' if value is not None else f'UNRESOLVED: sourced {key} required')
         return value
 
-    def terms(raw, keys, units):
+    def terms(field, keys, units):
+        raw = getattr(state, field)
         if not isinstance(raw, (tuple, list)) or len(raw) != len(keys):
             raw = (None,) * len(keys)
-        return tuple(supplied(key, value, units) for key, value in zip(keys, raw))
+        return tuple(supplied(key, value, units, state_field=field) for key, value in zip(keys, raw))
 
-    c11, c12, c21, c22 = terms(state.flapping_c_matrix, ('C11', 'C12', 'C21', 'C22'), 'N m s/rad')
-    a11, a12, a21, a22 = terms(state.flapping_a_matrix, ('A11', 'A12', 'A21', 'A22'), 'N m/rad')
-    b1, b2 = terms(state.flapping_forcing_nm, ('B1_with_controls', 'B2_with_controls'), 'N m')
-    prior_a, prior_b = terms(state.flapping_prior_rad, ('prior_a_bar1', 'prior_b_bar1'), 'rad')
+    c11, c12, c21, c22 = terms('flapping_c_matrix', ('C11', 'C12', 'C21', 'C22'), 'N m s/rad')
+    a_fields = ('A11', 'A12', 'A21', 'A22')
+    if state.flapping_a_matrix is None and a_matrix is not None:
+        a11, a12, a21, a22 = tuple(map(rotor_input_number, a_matrix))
+        for field, value in zip(a_fields, (a11, a12, a21, a22)):
+            audit_rotor_value(audit, f'in_plane_{field}', value, 'N m/rad', 'NASA CR-166536 p. A-26',
+                              status=force_status, reason='' if value is not None else 'Nonfinite calculated coefficient')
+            if value is None:
+                missing.append(field)
+    else:
+        a11, a12, a21, a22 = terms('flapping_a_matrix', a_fields, 'N m/rad')
+    b1, b2 = terms('flapping_forcing_nm', ('B1_with_controls', 'B2_with_controls'), 'N m')
+    prior_a, prior_b = terms('flapping_prior_rad', ('prior_a_bar1', 'prior_b_bar1'), 'rad')
     step = supplied('flapping_step_s', state.flapping_step_s, 's', positive=True)
     current_a = rotor_input_number(state.longitudinal_flap_rad) if source else None
     current_b = rotor_input_number(state.lateral_flap_rad) if source else None
     result_a = result_b = None
-    reason = 'Missing or invalid: ' + ', '.join(missing) if missing else ''
+    rate_a = rate_b = None
+    matrix_det = None
+    if None not in (c11, c12, c21, c22):
+        matrix_det = rotor_input_number(c11 * c22 - c12 * c21)
+    rate_state = (current_a, current_b) if None not in (current_a, current_b) else (prior_a, prior_b)
+    if matrix_det and None not in (a11, a12, a21, a22, b1, b2, *rate_state):
+        # A-28 uses det(C) to solve C x_dot = B - A x.
+        a, b = rate_state
+        forcing_a = b1 - a11 * a - a12 * b
+        forcing_b = b2 - a21 * a - a22 * b
+        rate_a = rotor_input_number((c22 * forcing_a - c12 * forcing_b) / matrix_det)
+        rate_b = rotor_input_number((c11 * forcing_b - c21 * forcing_a) / matrix_det)
+    reason = 'UNRESOLVED: ' + ', '.join(missing) if missing else ''
     if current_a is not None or current_b is not None:
         reason = ('Sourced current flapping states supplied' if None not in (current_a, current_b) else
                   'Supply both current flapping states, or omit them and provide a complete matrix step')
     elif not missing:
         # Backward Euler with the supplied, fixed step matrices. A-28 requires nonsingular C.
-        matrix_det = rotor_input_number(c11 * c22 - c12 * c21)
         m11, m12 = c11 + step * a11, c12 + step * a12
         m21, m22 = c21 + step * a21, c22 + step * a22
         step_det = rotor_input_number(m11 * m22 - m12 * m21)
@@ -2362,6 +2390,20 @@ def resolve_xv15_flapping(state, derived, audit, *, force_status):
     for key, value in (('a_bar1', result_a), ('b_bar1', result_b)):
         audit_rotor_value(audit, f'in_plane_integrated_{key}_rad', value, 'rad', equation + ' | backward Euler',
                           status=force_status, reason=reason)
+    for key, value in (('a_bar1', rate_a), ('b_bar1', rate_b)):
+        audit_rotor_value(audit, f'in_plane_{key}_rate_rad_s', value, 'rad/s', equation, status=force_status,
+                          reason='' if value is not None else 'UNRESOLVED: requires C, A, B and a wind-mast flap state')
+
+    flap_a, flap_b = (result_a, result_b) if result_a is not None else (current_a, current_b)
+    a_mast = b_mast = None
+    if None not in (xi, flap_a, flap_b):
+        cos_xi, sin_xi = math.cos(xi), math.sin(xi)
+        a_mast = flap_a * cos_xi + flap_b * sin_xi
+        b_mast = -flap_a * sin_xi + flap_b * cos_xi
+    for key, value in (('a1', a_mast), ('b1', b_mast)):
+        audit_rotor_value(audit, f'in_plane_mast_{key}_rad', value, 'rad',
+                          'NASA CR-166536 p. A-29, Section 8', status=force_status,
+                          reason='' if value is not None else 'UNRESOLVED: requires wind azimuth and both wind-mast flap angles')
 
 
 def xv15_mast_axes_body(sign, sin_beta, cos_beta, sin_phi, cos_phi):
@@ -2577,8 +2619,31 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
         wind_mast_assumptions += ' ' + PRESCRIBED_RATES_ASSUMPTION
     if geometry_blocker:
         missing.append(geometry_blocker)
-    for side, sign, operating_point, mast_angle_deg, (offset, offset_status, arm_source) in zip(
-            sides, (-1, 1), (inputs.left, inputs.right), rotor_mast_angles_deg, hub_arms):
+
+    def body_hub_velocity(offset):
+        if geometry_blocker or (prescribed_rates and not rates_known):
+            return (None, None, None)
+        x, y, z = offset
+        return (
+            sum_products((1, u), (q, z), (r, -y if y is not None else None)),
+            sum_products((1, v), (r, x), (p, -z if z is not None else None)),
+            sum_products((1, w), (p, y), (q, -x if x is not None else None)),
+        )
+
+    hub_body_velocities = tuple(body_hub_velocity(arm[0]) for arm in hub_arms)
+    beta_f = math.atan2(v, math.hypot(u, w)) if body_known and (u or v or w) else None
+    report_equation = in_plane_mode == 'equation'
+    correction_values, correction_reasons = {}, {}
+    if report_equation:
+        right_rpm = rotor_input_number(inputs.right.rpm, positive=True)
+        hub_heights = {side: getattr(getattr(inputs, side).in_plane_state, 'hub_height_agl_m', None) for side in sides}
+        correction_values, correction_reasons = XV15_HY_INFLOW['calculate_xv15_inflow_corrections'](
+            radius_m=radius, hub_height_m=hub_heights, body_u_mps=u, body_v_mps=v,
+            left_hub_body_mps=hub_body_velocities[0], right_hub_body_mps=hub_body_velocities[1],
+            right_omega_rad_s=right_rpm * math.tau / 60 if right_rpm is not None else None)
+
+    for side, sign, operating_point, mast_angle_deg, (offset, offset_status, arm_source), (u_hb, v_hb, w_hb) in zip(
+            sides, (-1, 1), (inputs.left, inputs.right), rotor_mast_angles_deg, hub_arms, hub_body_velocities):
         axes_known = None not in (mast_angle_deg, phi_deg)
         if mast_angle_deg is not None:
             beta = math.radians(mast_angle_deg)
@@ -2627,16 +2692,6 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
             # A-21 uses shaft Ω and CG speed. The norm is the law-of-cosines expression.
             tip_mach = rotor_input_number(math.hypot(cg_airspeed + shaft_tip_speed * cos_beta,
                                                      shaft_tip_speed * sin_beta) / sound_speed)
-        # A-18 and A-19 use omega × (CG to hub) in forward/right/down axes.
-        u_hb = v_hb = w_hb = None
-        if not geometry_blocker and (not prescribed_rates or rates_known):
-            neg_y = None if y_offset is None else -y_offset
-            neg_z = None if z is None else -z
-            neg_x = None if x is None else -x
-            u_hb = sum_products((1, u), (q, z), (r, neg_y))
-            v_hb = sum_products((1, v), (r, x), (p, neg_z))
-            w_hb = sum_products((1, w), (p, y_offset), (q, neg_x))
-
         axes = xv15_mast_axes_body(sign, sin_beta, cos_beta, sin_phi, cos_phi) if axes_known else None
 
         def to_mast(ub, vb, wb):
@@ -2705,7 +2760,7 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
             state, mu=advance_ratio, tip_mach=tip_mach, mast_angle_deg=mast_angle_deg, density=density,
             radius=radius, tip_speed=tip_speed, solidity=solidity, blade_count=blades, thrust_n=t,
             omega_effective=omega_effective, precone_rad=precone_rad, precone_source=precone_source,
-            reference_assumed=reference_assumed)
+            reference_assumed=reference_assumed, omega_shaft=omega)
         for key in ('in_plane_cr166536_ct', 'in_plane_cr166536_ct_over_sigma', 'in_plane_blade_alpha_r_rad', 'in_plane_blade_cd',
                     'in_plane_derived_cdf', 'in_plane_derived_coning_rad'):
             if derivation_audit[key] is not None:
@@ -2715,16 +2770,33 @@ def calculate_xv15_rotor_flow(inputs, aircraft, beta_deg, pitch_deg, forward_mps
                 if derivation_audit[key] is not None:
                     derivation_audit[f'{key}_status'] = ILLUSTRATIVE_CALCULATION
         resolve_xv15_induced_inflow(state, derivation_audit, thrust=t, mu=advance_ratio, lambda_zero=lambda_zero,
-                                    reference_assumed=reference_assumed)
+                                    reference_assumed=reference_assumed, report_equation=report_equation,
+                                    corrections=correction_values.get(side), correction_reasons=correction_reasons.get(side))
         induced = derivation_audit.get('in_plane_induced_inflow')
         if induced is not None:
             derived['induced_inflow'] = induced
-        resolve_xv15_flapping(state, derived, derivation_audit, force_status=calculated_force_status)
+        if state.inflow_distribution is None or not state.source:
+            distribution, reason = XV15_HY_INFLOW['calculate_xv15_inflow_distribution'](
+                advance_ratio, beta_f, coefficients=state.inflow_distribution_coefficients if state.source else None)
+            if distribution is not None:
+                derived['inflow_distribution'] = distribution
+            provenance = (' | ' + state.reference_input_source
+                          if 'inflow_distribution_coefficients' in state.reference_assumed_fields else '')
+            audit_rotor_value(derivation_audit, 'in_plane_inflow_distribution', distribution, '1',
+                              'NASA CR-166536 p. A-29, Section 7' + provenance,
+                              status=calculated_force_status, reason=reason)
+        a_matrix = calculate_xv15_flapping_a_matrix(
+            state, derived, radius=radius, q6=derivation_audit.get('in_plane_q6_n'),
+            mu=advance_ratio, lambda_zero=lambda_zero, delta3_tan=delta3_tan)
+        resolve_xv15_flapping(state, derived, derivation_audit, force_status=calculated_force_status, xi=xi,
+                              a_matrix=a_matrix)
         equation_blocker = ''
         if in_plane_mode == 'a31-reference':
             equation_blocker = A31_HY_DISPLAY_REASON
         elif in_plane_mode == 'equation' and not allow_illustrative_hy and calculated_force_status == ILLUSTRATIVE_CALCULATION:
             equation_blocker = 'Sourced operating inputs required. Current H/Y inputs include assumptions.'
+        elif report_equation and not reference_assumed and not allow_illustrative_hy:
+            equation_blocker = inputs.report_geometry_unresolved
         h_calc, y_calc, force_audit = calculate_xv15_in_plane_forces(
             state, xi=xi, mu=advance_ratio, lambda_zero=lambda_zero, p_hat=p_hat, q_hat=q_hat,
             tip_speed=tip_speed, radius=radius, density=density, solidity=solidity, delta3_tan=delta3_tan,
@@ -4763,7 +4835,7 @@ def report_phase2_missing_data(result, row):
             for detail, sides in entries.items():
                 prefix = ' and '.join(sides) + ' ' if sides else ''
                 if field == 'induced_inflow':
-                    label, _, missing = detail.partition(' — Missing or invalid: ')
+                    label, _, missing = detail.replace(' — UNRESOLVED. ', ' — ').partition(' — Missing or invalid: ')
                     if missing:
                         print(f'  {prefix}{label} — missing inputs for Fig. A1-3')
                         print_report_bullets(missing.partition('. ')[0].split(', '), indent='    ')
@@ -5444,6 +5516,13 @@ def report_transition_csvs(result, checkpoints, audit_path):
         ('induced_inflow_reason', 'in_plane_induced_convergence_reason'),
         ('induced_inflow_value_status', 'in_plane_induced_inflow_status'),
         ('induced_inflow_source', 'in_plane_induced_inflow_source'),
+        *((f'{quantity}{suffix}', f'in_plane_{quantity}{suffix}')
+          for quantity in ('cs0', 'cs1', 'cs2', 'cc1', 'cc2', 'tip_loss_factor', 'ground_effect_factor',
+                           'washout', 'side_by_side_factor', 'tandem_factor', 'inflow_distribution',
+                           'root_collective_rad', 'lateral_cyclic_wind_rad', 'longitudinal_cyclic_wind_rad', 'coning_rad',
+                           'longitudinal_flap_rad', 'lateral_flap_rad', 'a_bar1_rate_rad_s', 'b_bar1_rate_rad_s',
+                           'mast_a1_rad', 'mast_b1_rad')
+          for suffix in ('', '_units', '_status', '_source', '_reason')),
         ('h_inflow_c1_per_rotor', 'in_plane_h_lambda_coefficient'),
         ('h_inflow_c1_status', 'in_plane_h_lambda_coefficient_status'),
         ('h_inflow_c1_source', 'in_plane_h_lambda_coefficient_source'),
@@ -6351,8 +6430,9 @@ def main(argv=None):
     if args.trim_benchmark:
         aircraft = Aircraft()
         XV15_TRIM_BENCHMARK['report_xv15_trim_benchmark'](aircraft, XV15RotorInputs, XV15RotorOperatingPoint,
-                                                XV15InPlaneState, calculate_xv15_rotor_flow, XV15_LATERAL_MAST_TILT_DEG,
-                                                XV15_MAST_TILT_SOURCE, blade_inputs=xv15_gtrs_blade_inputs(aircraft))
+                                                XV15InPlaneState, calculate_xv15_rotor_flow, None,
+                                                'UNRESOLVED XV-15 mast cant (CR-166536 p. A-8)',
+                                                blade_inputs=xv15_gtrs_blade_inputs(aircraft), use_report_geometry=True)
         return
     cli_audit = {}
     for key, option, value in (

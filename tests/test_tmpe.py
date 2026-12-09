@@ -1146,9 +1146,12 @@ class NASAFlowTransitionTests(unittest.TestCase):
             self.assertAlmostEqual(first[f'{side}_rotor_tip_mach'], (tip_speed + math.hypot(5, 4, 1)) / sound_speed)
             self.assertAlmostEqual(first[f'{side}_in_plane_dn_n'], 1.225 * math.pi * 3.81**2 * tip_speed**2)
             self.assertIn('ILLUSTRATIVE', first[f'{side}_in_plane_cr166536_ct_status'])
-            self.assertGreater(first[f'{side}_in_plane_q6_n'], 0)
-            self.assertGreater(first[f'{side}_in_plane_profile_drag_factor'], 0)
+            self.assertIsNone(first[f'{side}_in_plane_q6_n'])
+            self.assertIsNone(first[f'{side}_in_plane_profile_drag_factor'])
+            self.assertIn('lift slope', first[f'{side}_in_plane_q6_n_reason'])
+            self.assertIn('CDMAX', first[f'{side}_in_plane_blade_cd_reason'])
             self.assertEqual(first[f'{side}_in_plane_tip_loss_factor'], .97)
+            self.assertIn('CR-166537 p. 20', first[f'{side}_in_plane_tip_loss_factor_source'])
             self.assertAlmostEqual(first[f'{side}_hub_u_mast_mps'], u)
             signed_lateral = -4 if side == 'left' else 4
             v_mast = signed_lateral * math.cos(phi) + w * math.sin(phi)
@@ -1333,6 +1336,7 @@ class NASAFlowTransitionTests(unittest.TestCase):
                     thrust_n=123, dn_n=row['left_in_plane_dn_n'], mu=row['mu_left'],
                     lambda_zero=row['left_in_plane_lambda_zero'], tip_loss_factor=.9,
                     ground_effect_factor=.8, washout=.25, side_by_side_factor=.05, tandem_factor=0,
+                    report_equation=True,
                 )
                 self.assertEqual(status, 'CONVERGED')
                 self.assertEqual(row['left_in_plane_induced_inflow_status'], status)
@@ -1407,9 +1411,11 @@ class NASAFlowTransitionTests(unittest.TestCase):
                     self.assertNotIn(label, output.getvalue())
                     self.assertIn('H/Y equation mode — NASA CR-166536 method selected', output.getvalue())
                     self.assertIn('NASA H/Y forces — UNAVAILABLE (0 of 4 calculated)', output.getvalue())
-                    self.assertIn('• First H/Y blocker — induced inflow ratio λᵢ', output.getvalue())
+                    self.assertIn('• First H/Y blocker — UNRESOLVED two-report geometry', output.getvalue())
+                    self.assertIn('induced inflow ratio λᵢ', output.getvalue())
                     self.assertIn('    • blade-pitch constant CS0\n    • blade-pitch constant CS1\n', output.getvalue())
-                    self.assertIn('    • T\n    • G\n    • WASHOUT\n', output.getvalue())
+                    self.assertIn('    • T\n', output.getvalue())
+                    self.assertIn('    • X_SS\n', output.getvalue())
                     self.assertFalse(row.get('a31_reference_h_n'))
                     self.assertIn('C₁R/L', row['left_nasa_in_plane_missing_inputs'])
                 else:
@@ -1428,7 +1434,7 @@ class NASAFlowTransitionTests(unittest.TestCase):
 
     def test_cli_hy_reference_applies_only_at_matching_condition(self):
         # Arbitrary software-test values exercise provenance and condition matching.
-        operating = dict(cs0=0, cs1=0, cs2=.4, cc1=0, cc2=0, profile_drag_factor=.05,
+        operating = dict(lift_slope_per_rad=5, cs0=0, cs1=0, cs2=.4, cc1=0, cc2=0, profile_drag_factor=.05,
                          h_inflow_c1_per_rotor=.2, induced_inflow=.1, inflow_distribution=1.5,
                          coning_rad=.02, longitudinal_flap_rad=.01, lateral_flap_rad=.02,
                          lateral_cyclic_mast_rad=.02, longitudinal_cyclic_mast_rad=.01)
@@ -1476,7 +1482,7 @@ class NASAFlowTransitionTests(unittest.TestCase):
         at_reference = dict(spatial_airspeed_mps=80 * 1852 / 3600, mass_kg=13000 * .45359237,
                             height_agl_m=24, flap_deg=40, flaperon_deg=25, left_nacelle_deg=75,
                             right_nacelle_deg=75, left_beta_m_deg=15, right_beta_m_deg=15,
-                            left_rotor_rpm=589, right_rotor_rpm=589)
+                            left_rotor_rpm=589, right_rotor_rpm=589, fuselage_alpha_deg=.655)
 
         def compare(row):
             return reference(row, ground_elevation_m=1500)
@@ -1486,6 +1492,8 @@ class NASAFlowTransitionTests(unittest.TestCase):
             (dict(right_rotor_rpm=565), 'Right rotor speed'),
             (dict(flaperon_deg=None), 'Flaperon unavailable'),
             (dict(height_agl_m=1524), 'MSL altitude'),
+            (dict(fuselage_alpha_deg=None), 'Angle of attack unavailable'),
+            (dict(fuselage_alpha_deg=0), 'Angle of attack 0 °'),
         ):
             with self.subTest(overrides=overrides):
                 result = compare(at_reference | overrides)
@@ -1970,11 +1978,22 @@ class NASAFlowTransitionTests(unittest.TestCase):
 
     def test_a31_benchmark_distinguishes_reference_normalization_and_missing_forces(self):
         benchmark = tmpe.runpy.run_path(str(tmpe.PROJECT_DIR / 'xv15_trim_benchmark.py'))
-        result = benchmark['evaluate_xv15_trim_benchmark'](
-            self.aircraft, tmpe.XV15RotorInputs, tmpe.XV15RotorOperatingPoint, tmpe.XV15InPlaneState,
-            tmpe.calculate_xv15_rotor_flow, tmpe.XV15_LATERAL_MAST_TILT_DEG, tmpe.XV15_MAST_TILT_SOURCE,
-            blade_inputs=tmpe.xv15_gtrs_blade_inputs(self.aircraft),
-        )
+        with patch.object(tmpe, 'calculate_xv15_rotor_flow', wraps=tmpe.calculate_xv15_rotor_flow) as calculate:
+            result = benchmark['evaluate_xv15_trim_benchmark'](
+                self.aircraft, tmpe.XV15RotorInputs, tmpe.XV15RotorOperatingPoint, tmpe.XV15InPlaneState,
+                calculate, tmpe.XV15_LATERAL_MAST_TILT_DEG, tmpe.XV15_MAST_TILT_SOURCE,
+                blade_inputs=tmpe.xv15_gtrs_blade_inputs(self.aircraft),
+            )
+        self.assertEqual(calculate.call_count, 1)
+        for side in ('left', 'right'):
+            point = getattr(calculate.call_args.args[0], side)
+            self.assertIsNone(point.t_n)
+            self.assertIsNone(point.h_n)
+            self.assertIsNone(point.y_n)
+            self.assertIsNone(point.in_plane_state.induced_inflow)
+            self.assertAlmostEqual(point.in_plane_state.root_collective_rad, math.radians(42.6151))
+            self.assertAlmostEqual(point.in_plane_state.longitudinal_cyclic_mast_rad, math.radians(1.5568))
+            self.assertEqual(point.in_plane_state.lateral_cyclic_mast_rad, 0)
         left = {row['quantity']: row for row in result['rows'] if row['side'] == 'left'}
         self.assertAlmostEqual(left['shaft tip speed (ft/s)']['calculated'], 771, places=2)
         self.assertEqual(left['advancing tip speed (ft/s)']['printed'], '902.1')
@@ -1982,12 +2001,28 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertAlmostEqual(left['advance ratio']['difference'], 0, delta=.0001)
         self.assertAlmostEqual(left['total inflow ratio']['difference'], 0, delta=.0001)
         self.assertAlmostEqual(left['axial thrust (lbf)']['difference'], 0, delta=.5)
-        self.assertAlmostEqual(left['blade CD']['difference'], 0, delta=.000002)
-        self.assertAlmostEqual(left['operating coning (deg)']['difference'], 0, delta=.0001)
+        self.assertIsNone(left['iterated total inflow ratio']['calculated'])
+        self.assertEqual(left['blade CD']['printed'], '0.015399')
+        self.assertIsNone(left['blade CD']['calculated'])
+        self.assertIn('CDMAX', left['blade CD']['reason'])
+        self.assertEqual(left['operating coning (deg)']['printed'], '2.2096')
+        self.assertIsNone(left['operating coning (deg)']['calculated'])
+        self.assertIn('K_HUB', left['operating coning (deg)']['reason'])
         self.assertIsNone(left['mast H (lbf)']['calculated'])
         self.assertIsNone(left['mast Y (lbf)']['calculated'])
         self.assertIsNone(left['C_RF']['printed'])
         self.assertGreater(left['C_RF']['calculated'], left['CT']['calculated'])
+
+        report_geometry = benchmark['evaluate_xv15_trim_benchmark'](
+            self.aircraft, tmpe.XV15RotorInputs, tmpe.XV15RotorOperatingPoint, tmpe.XV15InPlaneState,
+            tmpe.calculate_xv15_rotor_flow, None, 'Mast cant unresolved',
+            blade_inputs=tmpe.xv15_gtrs_blade_inputs(self.aircraft), use_report_geometry=True,
+        )
+        self.assertAlmostEqual(report_geometry['radius_m'], 3.8099985288)
+        report_rows = {row['quantity']: row for row in report_geometry['rows'] if row['side'] == 'left'}
+        for quantity in ('advance ratio', 'total inflow ratio', 'mast H (lbf)', 'mast Y (lbf)'):
+            self.assertIsNone(report_rows[quantity]['calculated'])
+            self.assertTrue(report_rows[quantity]['reason'])
 
     def test_illustrative_flow_advances_only_with_wing_table_coverage(self):
         result = self.transition(pitch_attitude_deg=10, illustrative_rotor_flow=True)
@@ -2234,12 +2269,16 @@ class NASAFlowTransitionTests(unittest.TestCase):
         self.assertIn('prior_a_bar1', audit['in_plane_integrated_a_bar1_rad_reason'])
 
         derived, audit = {}, {}
-        tmpe.resolve_xv15_flapping(state, derived, audit, force_status='CALCULATED')
+        tmpe.resolve_xv15_flapping(state, derived, audit, force_status='CALCULATED', xi=math.pi / 2)
         # (C + dt A) @ (.25, .125) equals C @ (.125, -.25) + dt B.
         self.assertEqual(derived['longitudinal_flap_rad'], .25)
         self.assertEqual(derived['lateral_flap_rad'], .125)
         self.assertEqual(audit['in_plane_integrated_a_bar1_rad_status'], 'CALCULATED')
         self.assertIn('Synthetic flapping fixture', audit['in_plane_prior_a_bar1_source'])
+        self.assertAlmostEqual(audit['in_plane_a_bar1_rate_rad_s'], 8.125 / 7)
+        self.assertAlmostEqual(audit['in_plane_b_bar1_rate_rad_s'], 11 / 7)
+        self.assertAlmostEqual(audit['in_plane_mast_a1_rad'], .125)
+        self.assertAlmostEqual(audit['in_plane_mast_b1_rad'], -.25)
 
     def test_blade_performance_requires_matching_inputs_and_uses_effective_speed(self):
         state = tmpe.XV15InPlaneState(

@@ -344,8 +344,9 @@ flapping histories, and other inputs. Any affected H/Y remains unavailable.
 `--phase2-hy-mode a31-reference` displays the fixed NASA GTRS trim printout
 with H = 147.18 lbf (654.7 N) and Y = 29.77 lbf (132.4 N) per rotor in
 local mast axes. The condition is 80 kt true airspeed, 75° nacelle and 15°
-mast on both sides, 13,000 lb, 5,000 ft MSL, 589 rpm on both sides, 40° flap
-and 25° flaperon. Each evaluated row compares all of these fields. MSL
+mast on both sides, 13,000 lb, 5,000 ft MSL, 589 rpm on both sides, 40° flap,
+25° flaperon and 0.655° fuselage angle of attack. Each evaluated row compares
+these fields. The reported calibrated airspeed is 80.01 kt. MSL
 altitude uses ground elevation plus AGL height. A differing or unavailable
 field produces `condition mismatch`. The reference uses dedicated
 `a31_reference_*` fields in the existing audit, checkpoint and rotor CSVs.
@@ -406,15 +407,17 @@ Y = -H_bar * sin(xi) + Y_bar * cos(xi)
 
 Each rotated force requires only the intermediate terms with nonzero
 rotation coefficients. For example, an exact `xi = 0` permits `Y` from
-`Y_bar` even with `H_bar` unavailable. The p. A-30 scan prints `C₁R/L` for
-the coefficient multiplying `lambda * (3/2 * a_bar1 - p_hat)`. Providers
+`Y_bar` even with `H_bar` unavailable. The indexed p. A-30 text identifies
+`C₁R` for the coefficient multiplying `lambda * (3/2 * a_bar1 - p_hat)`.
+The definition and original glyph are **UNRESOLVED**. Section 9 substitutes
+`L` for the left rotor. Providers
 can supply its sourced per-rotor value through `h_inflow_c1_per_rotor` in
 `XV15InPlaneState`. Use `h_lambda_coefficient` as a practice candidate only
 with the illustrative opt-in. Equation mode uses the evaluated force
 equations for H and Y. The resultant `C_RF` requires `T`, `H`, `Y`, density,
 radius, and effective rotor speed (p. A-38). Thrust-dependent calculations from
 illustrative or assumed thrust carry an illustrative, unvalidated status.
-[NASA CR-166536, pp. A-30–A-31, A-38](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=166)
+[NASA CR-166536, pp. A-30–A-31](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=98).
 
 Attach a sourced `XV15InPlaneState` to `XV15RotorOperatingPoint.in_plane_state`
 for each rotor. Provide the input citations in `source` and describe any
@@ -424,21 +427,51 @@ over values derived from raw inputs.
 | Operating value | Provider fields and dependencies |
 | --- | --- |
 | Effective lift slope `a_R` and force scale `Q6` | Supply `lift_slope_per_rad` or the report's average lift coefficients `blade_lift_a0`, `blade_lift_a1`, and `blade_lift_a2`. The derivation also needs `mu`, `M_TIP`, and the mast angle. `Q6` needs the selected slope, `DN`, and geometric solidity. |
-| Blade-pitch constants `CSn` and `CCn` | Supply the required operating constants or `root_collective_rad` and each sourced `twist_terms_n0` through `twist_terms_n3` tuple as `(TW1n, TW2n, TW3n, TW4n)`. Root collective uses the report's datum. The CLI pilot collective has no verified root-collective mapping. |
+| Blade-pitch constants `CSn` and `CCn` | Supply the required operating constants, or `root_collective_rad` and sourced twist terms or twist stations. Root collective uses the report's datum. The CLI pilot collective has no verified root-collective mapping. |
 | Profile drag factor `Cdf` | Supply `profile_drag_factor` or all three `blade_drag_delta*` values and `cdmax`, `cdalph`, `cdlim`, `cdmach`, and `cdfact`. The p. A-22 calculation also uses `M_TIP`, blade count, and `alpha_r = 7 * (T / DN) / (sigma * a_R)`. |
-| Operating coning angle | Supply `coning_rad` or `blade_flapping_inertia_kg_m2` and `coning_hub_spring_nm_per_rad` for the coning spring `K_HUB`. The p. A-22 equation uses the configuration precone, per-rotor thrust, blade count, radius, and effective `Omega_prime`. A provider can supply `precone_rad` in place of the 2.5° XML precone. The report's `TW34` is 34.525° and is recorded in radians. |
-| Induced inflow `lambda_i` | Supply sourced `induced_inflow` at the operating point, or supply the complete Fig. A1-3 inputs for iteration. The audit reports any missing inputs among `T`, `DN`, `mu`, `lambda_0`, `B`, `G`, `WASHOUT`, `X_SS` and `X_SF`. Total inflow is `lambda_0 + lambda_i`. Operating `inflow_distribution` (`K`) is a separate H/Y input. |
-| Wind-mast flapping `a_bar1`, `b_bar1` | Supply both current angles in `longitudinal_flap_rad` and `lateral_flap_rad`, or provide `flapping_c_matrix` (N m s/rad) and `flapping_a_matrix` (N m/rad) as four row-major entries each, `flapping_forcing_nm` as the matched-control `(B1, B2)` pair, `flapping_prior_rad`, and a positive `flapping_step_s`. TMPE applies a backward Euler step with the supplied terms held fixed for that step. Supply the local cyclic angles in `lateral_cyclic_mast_rad` and `longitudinal_cyclic_mast_rad` for the force formulas. |
+| Operating coning angle | Supply `coning_rad` or calculate it from per-rotor thrust, radius, blade count, precone, blade inertia, shaft speed and `K_HUB` on p. A-22. `TW34` is the 34.525° twist at 0.75R and enters the flapping equations. |
+| Induced inflow `lambda_i` | Supply a sourced operating value, or iterate using `T`, `DN`, `mu`, `lambda_0`, `B`, `G`, `WASHOUT`, `X_SS` and `X_SF`. `WASHOUT` cancels exactly when `G = 1`. Total inflow is `lambda_0 + lambda_i`. |
+| Wind-mast flapping `a_bar1`, `b_bar1` | Supply both current angles, or supply the flapping matrices, forcing vector, prior angles and step size. The runtime can derive the A-26 stiffness matrix from the current state and a sourced flapping spring. The A-28 step solves `C x_dot = B - A x` and integrates with backward Euler at frozen coefficients. The A-29 transform reports mast-axis flap angles. H/Y use the wind-mast flap angles. |
 
-The XV-15 companion input decks list candidate twist stations, lift and
-drag coefficients, stiffnesses, and inflow parameters. Appendix I and
-Appendix J report different `a2` signs, and the operating configuration
-must match before selecting the deck. Candidate blade-performance and
-inflow parameters require an explicit source-backed match.
-Default CLI runs report unavailable `H_bar`, `Y_bar`, `H`, `Y`, and `C_RF`
-when the operating inputs are missing. The wide audit gives the individual
-missing dependencies, with force results and status in the rotor CSV.
-[NASA CR-166535, Appendices I and J](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166535_881.pdf)
+### H/Y source audit
+
+Only NASA CR-166536 and CR-166537 were used for the H/Y extraction.
+The data files preserve the printed values and units, with calculated
+conversions and unresolved entries recorded explicitly.
+
+- [Blade inputs and geometry](../MY_physics_engine/data(v.2)/xv15_hy_blade.csv)
+  includes profile-drag coefficients, tip loss, and the 0.75R twist. The
+  report-only trim diagnostic uses the radius calculated from advancing
+  tip speed, shaft RPM, true airspeed and mast angle.
+- [Inflow inputs](../MY_physics_engine/data(v.2)/xv15_hy_inflow.csv)
+  includes the reported ground-effect fit and iteration constants.
+- [80-kt trim benchmark](../MY_physics_engine/data(v.2)/xv15_hy_trim_benchmark.csv)
+  includes the reported controls and per-rotor loads. The A-31 condition
+  is 80.00 kt true and 80.01 kt calibrated, 13,000 lb, 5,000 ft, 75° nacelle,
+  15° mast, 589 rpm, 40°/25° flaps and 0.655° angle of attack.
+  Per-rotor targets are left/right thrust 4520.48/4520.47 lbf,
+  H 147.18 lbf, Y 29.77 lbf, Cₜ 0.006518 and Cᴅ 0.015399.
+  The benchmark passes the printed operating condition and swashplate angles to the
+  solver and computes normalization checks in the comparison table.
+
+| Status | Fields and units | Printed source | Runtime |
+| --- | --- | --- | --- |
+| Calculated | `TW1n`–`TW4n`, `CS0`–`CS2`, `CC1`–`CC2`, dimensionless | CR-166536 A-14–A-15, A-21 | `calculate_blade_twist_terms` integrates the span segments. `calculate_xv15_blade_performance` combines `(TW1n−TW3n, TW2n+TW4n)` with each rotor's root collective to form the sine and cosine constants. |
+| Calculated | `DN`, `Q6` in lbf in the report and N in TMPE. `mu`, `lambda_0`, `Cdf` dimensionless. | CR-166536 A-15–A-22 | `calculate_xv15_rotor_flow` transforms local hub airflow. `calculate_xv15_blade_performance` applies the effective lift slope and profile drag. The negative CDRISE at CR-166537 A-31 confirms subtracting the printed positive onset Mach. |
+| Calculated | `lambda_i`, `lambda`, `G`, `WASHOUT`, `X_SS`, `X_SF` dimensionless. `w_i` in ft/s and m/s. | CR-166536 13–14, A-20, A-23–A-25. CR-166537 16. | `resolve_xv15_induced_inflow` uses the A-24 inner iteration for supplied thrust, with the denominator sign and grouping from p. 13. The A-25 coupled thrust iteration and its maximum-thrust lookup remain **UNRESOLVED**. |
+| Calculated | Local inflow distribution `K_R/L`, dimensionless | CR-166536 A-29 | `calculate_xv15_inflow_distribution` blends by fuselage sideslip below `MUL0`, adds the `KMU2` slope up to `MUH1`, and holds the upper value. Breakpoint values use the common limit of adjacent branches. |
+| Calculated | Coning and first-harmonic flap angles, rad. Flap rates, rad/s. Stiffness matrix, N·m/rad in TMPE. | CR-166536 A-22, A-26–A-29 | `calculate_xv15_blade_performance` evaluates coning with inputs. `calculate_xv15_flapping_a_matrix` and `resolve_xv15_flapping` handle the matrix, integration, and mast transform. |
+| Calculated | Wind-mast and mast-axis H/Y, lbf in the report and N in TMPE | CR-166536 A-10, A-13, A-30–A-31 | `calculate_xv15_in_plane_forces` uses the right equations with local R/L inputs and the same signed rotation per rotor. Body projection uses the mirrored mast bases in `calculate_xv15_rotor_flow`. Positive H is aft at helicopter mast incidence. The local Y directions mirror across the aircraft centerline. |
+| Reported | Swashplate `θ0=42.6151°`, `B1=1.5568°`, `A1=0.0000°` per rotor. Governor pitch `1.717°`. | CR-166537 A-31. CR-166536 A-7–A-8, A-21, A-131–A-132 define the controls. | `evaluate_xv15_trim_benchmark` uses the swashplate angles. `calculate_xv15_in_plane_forces` rotates the cyclic angles by local wind azimuth. The governor contribution belongs to the printed collective angle. |
+| **UNRESOLVED** | `C₁R/L`, dimensionless. Signed pitch-flap coupling, deg. | CR-166536 A-8, A-16, A-30 | No coefficient definition or numerical value was verified. The indexed A-30 text also renders an ambiguous trailing character on the pitch-flap angle. The implementation uses the signed `δ3` input defined on A-8 and A-16. |
+| **UNRESOLVED** | Blade lift inputs, twist stations and pitch datum, `CDMAX`, blade count and chord, lateral mast cant, precone, inertia and springs | CR-166536 A-8–A-9, A-14–A-16, A-20–A-22, A-26 | Units and definitions are in the blade CSV. Built-in Phase 2 report-mode H/Y requires verified force geometry. Existing design geometry is visible in the airflow diagnostics. A separate explicit reference scenario retains its assumed-input status. |
+| **UNRESOLVED** | `MUL0`, `MUH1`, `KMU1`, `KMU2`, `KMUSF`, dimensionless. `GEWASH`, s/ft. `SFWASH`, ft/s. The interference table knots, dimensionless. | CR-166536 A-6, A-9–A-10, A-23, A-29 and Appendix B Tables 1-II, 1-III | The runtime exposes the missing inputs. The rotor Appendix B numerical pages were unavailable for verification. |
+| **UNRESOLVED** | Forcing vector, N·m. Dynamic C matrix, N·m·s/rad. Prior wind-mast flap angles, rad, and integration step, s. | CR-166536 A-22, A-26–A-28. CR-166537 A-31. | Indexed A-27–A-28 exponents and brackets are ambiguous. Runtime integration requires supplied dynamic coefficients and prior state. The trim output is one steady operating point. |
+
+The NASA indexed pages provided the equation text. Original rotor Appendix B
+page images and the A-30 glyph could not be checked independently. The
+benchmark CSV identifies peripheral entries retained from the project's
+earlier A-31 transcription. [NASA CR-166536, Appendix A](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=82), [NASA CR-166537, p. A-31](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166537_883.pdf#page=121).
 
 ### Alternate coefficient inputs
 
@@ -474,7 +507,8 @@ numeric fields take values in the units shown below.
 | `rotors.left` and `rotors.right` | Include either or both. Each record requires `rpm` and `thrust_n` for that rotor at the reference point. |
 | `rotors.<side>.operating.h_inflow_c1_per_rotor` | Your signed dimensionless C₁R/L value in the CR-166536 p. A-30 H-bar convention. Include `induced_inflow` (λᵢ), `lateral_cyclic_mast_rad` (A₁) and `longitudinal_cyclic_mast_rad` (B₁). Describe blade pitch with `root_collective_rad` or supply all five dimensionless terms `cs0`, `cs1`, `cs2`, `cc1`, `cc2`. |
 | Other `operating` inputs | `lift_slope_per_rad` in 1/rad. `coning_rad`, `longitudinal_flap_rad`, `lateral_flap_rad` in radians. `profile_drag_factor`, `inflow_distribution`, `ground_effect_factor`, `washout`, `side_by_side_factor` and `tandem_factor` are dimensionless. |
-| `rotors.<side>.blade_configuration` | Optional fixed `tip_loss_factor` and `twist_terms_n0` through `twist_terms_n3`. Each twist entry is the dimensionless four-element array `[TW1n, TW2n, TW3n, TW4n]`. |
+| Optional flapping and height inputs in `operating` | `hub_height_agl_m`, measured at the rotor hub. `flapping_c_matrix` in N·m·s/rad and `flapping_a_matrix` in N·m/rad, four row-major entries each. `flapping_spring_nm_per_rad` can support derivation of the A matrix. `flapping_forcing_nm` is the two-term forcing vector in N·m. `flapping_prior_rad` is the prior wind-mast flap pair and `flapping_step_s` is the step in seconds. |
+| `rotors.<side>.blade_configuration` | Optional dimensionless `tip_loss_factor`, arrays `twist_terms_n0` through `twist_terms_n3` in `[TW1n, TW2n, TW3n, TW4n]` order, and `inflow_distribution_coefficients` as `[MUL0, MUH1, KMU1, KMU2, KMUSF]`. To calculate twist terms, provide `twist_stations` as `[r/R, pitch_rad]` pairs from tip to aerodynamic cutout, plus `rotor_center_pitch_rad` and `zero_lift_angle_rad`. |
 
 TMPE checks every declared condition at each step using a numeric tolerance
 of `1e-6` absolute or relative. It also checks existing sourced rotor inputs
@@ -485,14 +519,10 @@ still require the rest of their operating inputs. During strict or prescribed
 flight, computed loads are diagnostic. The planar force demonstration can use
 the assumed loads when its own force balance is available.
 
-The fixed deck loads from `xv15_gtrs_blade_inputs()` when the XML rotor geometry
-matches the documented blade configuration. It supplies lift and drag model
-constants, blade inertia, the coning spring, and tip-loss factor. Independently,
-`transition_rotor_inputs()` normally holds the XML design-hover speed at 565 rpm
-and computes airflow from the scenario. The hand-derived hover-equilibrium
-`C_T = 0.0102` in `rotor.xml` belongs to the Phase 1 fixed-CT prototype. The
-A-31 trim loads in `xv15_trim_benchmark.py` are comparison values. An operating
-C₁R/L value requires the reference file or a sourced Python rotor provider.
+`xv15_gtrs_blade_inputs()` loads the reported defaults from the blade CSV.
+`transition_rotor_inputs()` holds the designed hover RPM for the existing
+airflow diagnostics. Equation-mode results depend on the operating inputs
+and report geometry above. The A-31 loads stay in the comparison dataset.
 
 ## Data availability
 

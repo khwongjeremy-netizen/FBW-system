@@ -1,0 +1,54 @@
+scope,field,report_symbol,reported_value,reported_unit,report,printed_page,data_status,calculated_si_value,si_unit,notes
+aircraft,airspeed_kt,VT,80.00,kt,NASA CR-166537 / TR-1195-1,A-31,reported,41.15555555556,m/s,True airspeed. Confirmed by the matching case header on A-32.
+aircraft,calibrated_airspeed_kt,CAL. AIRSPEED,80.01,kt,NASA CR-166537 / TR-1195-1,A-31,reported,41.1607,m/s,Calibrated airspeed.
+aircraft,nacelle_deg,NACELLE INCIDENCE,75.0,deg,NASA CR-166537 / TR-1195-1,A-31,reported,1.308996938996,rad,
+aircraft,mast_deg,MAST ANGLE,15.00,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0.2617993877991,rad,
+aircraft,gross_weight_lb,GW,13000.0,lb,NASA CR-166537 / TR-1195-1,A-31,reported,5896.70081,kg,Equivalent mass for TMPE.
+aircraft,altitude_ft,ALTITUDE,5000.00,ft,NASA CR-166537 / TR-1195-1,A-31,reported,1524,m,
+aircraft,rpm,RPM,589.00,rpm,NASA CR-166537 / TR-1195-1,A-31,reported,61.67993576548,rad/s,
+aircraft,flap_deg,FLAP SETTING,40,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0.6981317007977,rad,First member of 40/25.
+aircraft,flaperon_deg,FLAP SETTING,25,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0.4363323129986,rad,Second member of 40/25.
+aircraft,body_u_fps,UB,135.0,ft/s,NASA CR-166537 / TR-1195-1,A-31,reported,41.148,m/s,
+aircraft,body_v_fps,VB,0.2013E-07,ft/s,NASA CR-166537 / TR-1195-1,A-31,reported,6.135624e-09,m/s,
+aircraft,body_w_fps,WB,1.544,ft/s,NASA CR-166537 / TR-1195-1,A-31,reported,0.4706112,m/s,
+aircraft,body_p_deg_s,P,0.0000E+00,deg/s,NASA CR-166537 / TR-1195-1,A-31,reported,0,rad/s,Existing A-31 scan transcription of body-axis rate.
+aircraft,body_q_deg_s,Q,0.0000E+00,deg/s,NASA CR-166537 / TR-1195-1,A-31,reported,0,rad/s,Existing A-31 scan transcription of body-axis rate.
+aircraft,body_r_deg_s,R,0.0000E+00,deg/s,NASA CR-166537 / TR-1195-1,A-31,reported,0,rad/s,Existing A-31 scan transcription of body-axis rate.
+aircraft,alpha_deg,ANGLE OF ATTACK,0.655,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0.01143190660056,rad,
+aircraft,pitch_deg,PITCH ANGLE,0.655,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0.01143190660056,rad,
+aircraft,sideslip_deg,SIDESLIP ANGLE,0.000,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0,rad,
+aircraft,roll_deg,ROLL ANGLE,0.000,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0,rad,
+aircraft,yaw_deg,YAW ANGLE,0.000,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0,rad,
+aircraft,flight_path_deg,FLIGHT PATH ANGLE,0.000,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0,rad,
+aircraft,density_slug_ft3,AIR DENSITY,0.2377E-02,slug/ft³,NASA CR-166537 / TR-1195-1,A-31,reported,1.225055451321,kg/m³,Existing A-31 scan transcription; consistent with the printed dynamic pressure.
+aircraft,ambient_temp_printed_deg_r,AMBIENT TEMP,288.16,DEG-R,NASA CR-166537 / TR-1195-1,A-31,reported,,,Printed label retained. The physical temperature scale is unresolved.
+aircraft,ambient_temperature_scale,AMBIENT TEMP,,temperature scale,NASA CR-166537 / TR-1195-1,A-31,UNRESOLVED,,,The printed 288.16 DEG-R entry is inconsistent with the separately reported 15.00 DEG-C.
+aircraft,outside_temp_c,OUTSIDE AIR TEMP,15.00,deg C,NASA CR-166537 / TR-1195-1,A-31,reported,,,
+controls,collective_pilot_in,COL (+),4.4897,in,NASA CR-166537 / TR-1195-1,A-31,reported,0.11403838,m,
+controls,longitudinal_pilot_in,LONG (FWD),5.3990,in,NASA CR-166537 / TR-1195-1,A-31,reported,0.1371346,m,
+controls,lateral_pilot_in,LAT (LHD),4.8000,in,NASA CR-166537 / TR-1195-1,A-31,reported,0.12192,m,
+controls,pedal_pilot_in,PEDAL (RT),2.3000,in,NASA CR-166537 / TR-1195-1,A-31,reported,0.05842,m,
+both_rotors,h_lbf,H-FORCE,147.18,lbf,NASA CR-166537 / TR-1195-1,A-31,reported,654.689257334,N,Positive in each rotor local mast-axis convention. Comparison target.
+both_rotors,y_lbf,Y-FORCE,29.77,lbf,NASA CR-166537 / TR-1195-1,A-31,reported,132.4235574863,N,Positive in each rotor local mast-axis convention. Comparison target.
+both_rotors,tip_speed_fps,TIP SPEED,902.1,ft/s,NASA CR-166537 / TR-1195-1,A-31,reported,274.96008,m/s,Advancing tip speed.
+both_rotors,tip_mach,BLADE TIP MACH NO.,0.8080,1,NASA CR-166537 / TR-1195-1,A-31,reported,,,
+both_rotors,advance_ratio,ADVANCE RATIO,0.1697,1,NASA CR-166537 / TR-1195-1,A-31,reported,,,Existing A-31 scan transcription.
+both_rotors,total_inflow_ratio,INFLOW RATIO,0.0611,1,NASA CR-166537 / TR-1195-1,A-31,reported,,,
+both_rotors,ct,COEFF THRUST,0.006518,1,NASA CR-166537 / TR-1195-1,A-31,reported,,,Comparison target.
+both_rotors,cp,COEFF POWER,0.000556,1,NASA CR-166537 / TR-1195-1,A-31,reported,,,Existing A-31 scan transcription.
+both_rotors,cd,COEFF DRAG,0.015399,1,NASA CR-166537 / TR-1195-1,A-31,reported,,,Comparison target.
+both_rotors,power_shp,POWER,540.4,hp,NASA CR-166537 / TR-1195-1,A-31,reported,402976.2106031,W,
+both_rotors,torque_ft_lbf,TORQUE,4819.,ft·lbf,NASA CR-166537 / TR-1195-1,A-31,reported,6533.686693009,N·m,Existing A-31 scan transcription.
+both_rotors,coning_deg,A0,2.2096,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0.03856479515207,rad,Existing A-31 scan transcription of trim flapping output.
+both_rotors,longitudinal_flap_deg,A1,0.2945,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0.005139994647123,rad,Existing A-31 scan transcription of trim flapping output.
+both_rotors,lateral_flap_deg,B1,3.0553,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0.05332504463618,rad,Existing A-31 scan transcription of trim flapping output.
+both_rotors,theta0_deg,THETA0,42.6151,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0.7437738060666,rad,Swashplate collective; CR-166536 A-131 defines the collective including the governor contribution.
+both_rotors,b1_deg,B1,1.5568,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0.02717128579505,rad,Swashplate longitudinal cyclic per CR-166536 A-131–A-132.
+both_rotors,a1_deg,A1,0.0000,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0,rad,Swashplate lateral cyclic per CR-166536 A-132.
+both_rotors,governor_pitch_deg,GOV. PITCH,1.717,deg,NASA CR-166537 / TR-1195-1,A-31,reported,0.02996730325674,rad,Printed separately from the swashplate angles.
+left,thrust_lbf,THRUST,4520.48,lbf,NASA CR-166537 / TR-1195-1,A-31,reported,20108.09684735,N,Mast-axis trim output. Comparison target.
+left,induced_velocity_fps,INDUCED VELOCITY,13.6777,ft/s,NASA CR-166537 / TR-1195-1,A-31,reported,4.16896296,m/s,Per-rotor trim output.
+right,thrust_lbf,THRUST,4520.47,lbf,NASA CR-166537 / TR-1195-1,A-31,reported,20108.05236514,N,Mast-axis trim output. Comparison target.
+right,induced_velocity_fps,INDUCED VELOCITY,13.6776,ft/s,NASA CR-166537 / TR-1195-1,A-31,reported,4.16893248,m/s,Per-rotor trim output.
+both_rotors,prior_wind_mast_flapping,prior ā1 and b̄1,,rad,NASA CR-166537 / TR-1195-1,A-31,UNRESOLVED,,,The trim output gives flapping at the printed condition. Prior integration states are absent.
+both_rotors,flapping_time_step,Δt,,s,NASA CR-166537 / TR-1195-1,A-31,UNRESOLVED,,,The trim print time is elapsed calculation time.
