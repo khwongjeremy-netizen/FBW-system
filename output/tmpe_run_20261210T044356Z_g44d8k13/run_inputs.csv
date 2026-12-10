@@ -1,0 +1,23 @@
+run_id,group,parameter,value,units,status,source,reason
+tmpe_run_20261210T044356Z_g44d8k13,Weather,Air density,1.225,kg/m³,DEFAULT,TMPE scenario default,
+tmpe_run_20261210T044356Z_g44d8k13,Weather,Air temperature,15.0,°C,DEFAULT,TMPE scenario default,
+tmpe_run_20261210T044356Z_g44d8k13,Weather,Wind speed,0.0,m/s,DEFAULT,TMPE scenario default,
+tmpe_run_20261210T044356Z_g44d8k13,Weather,Wind from clockwise from north,0.0,°,DEFAULT,TMPE scenario default,Bearing has no effect in calm air
+tmpe_run_20261210T044356Z_g44d8k13,Initial state,Initial position (north / east / AGL),"(0.0, 0.0, 0.0)",m,DEFAULT,TMPE scenario default,
+tmpe_run_20261210T044356Z_g44d8k13,Initial state,Initial velocity (north / east / up),"(0.0, 0.0, 0.0)",m/s,DEFAULT,TMPE scenario default,
+tmpe_run_20261210T044356Z_g44d8k13,Initial state,Initial attitude (roll / pitch / heading),"(0.0, 0.0, 0.0)",°,DEFAULT,TMPE scenario default,
+tmpe_run_20261210T044356Z_g44d8k13,Initial state,Initial body rates (p / q / r),"(0.0, 0.0, 0.0)",°/s,DEFAULT,TMPE scenario default,
+tmpe_run_20261210T044356Z_g44d8k13,Aircraft and controls,Aircraft mass,5896.70081,kg,XML DEFAULT,"mass.xml design gross, converted from lb",Held constant through the run
+tmpe_run_20261210T044356Z_g44d8k13,Aircraft and controls,Rotor RPM (both rotors),565.0,rpm,XML DEFAULT,rotor.xml: proprotor_and_drive_system/design_rotor_speed[@mode='hover'],Held constant through the run
+tmpe_run_20261210T044356Z_g44d8k13,Aircraft and controls,Rotor baseline CT,0.0102,1,ASSUMED DEFAULT,rotor.xml: proprotor_and_drive_system/prototype_thrust_model/thrust_coefficient,Prototype axial-thrust reference for speed feedback
+tmpe_run_20261210T044356Z_g44d8k13,Aircraft and controls,Phase 1 nacelle angle,90.0,°,XML DEFAULT,aircraft.xml helicopter configuration,Both nacelles held through Phase 1
+tmpe_run_20261210T044356Z_g44d8k13,Aircraft and controls,Phase 2 nacelle angle,0.0,°,DEFAULT,TMPE scenario default,"Both nacelles ramp linearly to this angle during transition, then hold"
+tmpe_run_20261210T044356Z_g44d8k13,Aircraft and controls,Flap / flaperon,"(40.0, 25.0)",°,DEFAULT,TMPE scenario default,One Appendix B table pair held through all phases
+tmpe_run_20261210T044356Z_g44d8k13,Timing,Phase 1 duration,10.0,s,DEFAULT,TMPE scenario default,
+tmpe_run_20261210T044356Z_g44d8k13,Timing,Transition duration,12.0,s,DEFAULT,TMPE scenario default,
+tmpe_run_20261210T044356Z_g44d8k13,Timing,Phase 2 duration,20.0,s,DEFAULT,TMPE scenario default,
+tmpe_run_20261210T044356Z_g44d8k13,Timing,Integration timestep,0.1,s,DEFAULT,TMPE scenario default,
+tmpe_run_20261210T044356Z_g44d8k13,Aircraft and controls,Pitch and body-rate response,Integrated from moments,,ASSUMED,ASSUMED attitude controller with axial-moment compensation and diagonal inertia interpolated between the historical inertia.xml endpoints,"The test controller targets level roll, north heading, and climb-rate-dependent pitch"
+tmpe_run_20261210T044356Z_g44d8k13,Aircraft and controls,Rotor H/Y operating inputs,Equation inputs with software defaults,,ASSUMED,NASA CR-166536 Appendix A and TMPE software defaults,"Unavailable blade harmonics, cyclic, flapping and H inflow coefficient C1R/L use test values"
+tmpe_run_20261210T044356Z_g44d8k13,Aircraft and controls,CG and hub geometry,Fixed centerline CG,,ASSUMED,"NASA CR-166535 pp. 21 and 28, GTRSIM shaft pivot and 13,000 lb hover CG. CR-166536 p. B-16 mast length. ASSUMED fixed centerline CG and runway waterline zero.","The 13,000 lb reference geometry and inertia remain in use at edited masses"
+tmpe_run_20261210T044356Z_g44d8k13,Playback,Show animation,No,,SELECTED,Animation prompt [Y/n],CSV reports are saved independently of playback

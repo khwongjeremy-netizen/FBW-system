@@ -2271,15 +2271,35 @@ class IntegratedFlightTests(unittest.TestCase):
             trim = unittest.mock.Mock(side_effect=AssertionError('Integrated flight must compute its own AoA'))
             with (patch.object(tmpe.runpy, 'run_path', side_effect=load_script),
                   patch.dict(tmpe.XV15_TRIM_PITCH, estimate_trim_pitch=trim),
-                  patch('builtins.input', side_effect=AssertionError('Normal runs require no prompts')),
+                  patch('builtins.input', side_effect=['', '']) as prompt,
                   contextlib.redirect_stdout(output)):
-                self.assertEqual(tmpe.main(['--transition-audit', str(audit)]), 0)
+                self.assertEqual(tmpe.main(['--output-dir', directory, '--transition-audit', str(audit)]), 0)
             with audit.open(newline='') as stream:
                 rows = list(csv.DictReader(stream))
+            run_dir, = Path(directory).resolve().glob('tmpe_run_*')
+            self.assertEqual(audit.read_bytes(), (run_dir / 'flight_audit.csv').read_bytes())
+            for name, phase, count in (
+                ('phase_1_history.csv', 'Phase 1', 101),
+                ('transition_history.csv', 'Conversion', 121),
+                ('phase_2_history.csv', 'Phase 2', 201),
+                ('aerodynamic_lookup.csv', None, 423),
+                ('rotor_hy.csv', None, 423),
+                ('blockers_assumptions_status.csv', None, 423),
+            ):
+                with (run_dir / name).open(newline='') as stream:
+                    exported = list(csv.DictReader(stream))
+                expected = [row for row in rows if phase is None or row['phase'] == phase]
+                self.assertEqual(len(exported), count, name)
+                for row, original in zip(exported, expected, strict=True):
+                    for key in ('run_id', 'sample_index', 'phase', 'phase_time_s', 'simulation_time_s'):
+                        self.assertEqual(row[key], original[key], (name, key))
 
         render.assert_called_once()
         trim.assert_not_called()
+        self.assertEqual(prompt.call_args_list[0].args[0].strip(), 'Show the animation after the simulation? [Y/n]')
         self.assertIsNone(render.call_args.kwargs.get('export_path'))
+        self.assertTrue(render.call_args.kwargs['display'])
+        self.assertEqual(render.call_args.kwargs['default_export_path'], run_dir / 'tmpe-flight.html')
         trace, = render.call_args.args
         self.assertEqual(trace['transition_status'], 'COMPLETED')
         self.assertEqual(trace['phase_elapsed'], {'Phase 1': 10, 'Conversion': 12, 'Phase 2': 20})
@@ -2316,6 +2336,41 @@ class IntegratedFlightTests(unittest.TestCase):
         for coefficient in ('cl', 'cd'):
             self.assertTrue(any(frame[f'{coefficient}_lookup_kind'] == 'interpolated'
                                 and frame['wing_pylon_lookup_query'] == 'QUERIED' for frame in transition))
+
+    def test_scenario_edits_are_used_and_declining_animation_preserves_records(self):
+        answers = ['n', 'y', '1.18', '12', '3', '270', '10:20:100', '24:2:1', '1:2:3', '1:2:3',
+                   '6000', '550', '.011', '88', '15', '20:12.5', '.2', '.3', '.4', '.05']
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            with patch('builtins.input', side_effect=answers), contextlib.redirect_stdout(output):
+                self.assertEqual(tmpe.main(['--output-dir', directory]), 0)
+            run_dir, = Path(directory).glob('tmpe_run_*')
+            self.assertFalse(list(run_dir.glob('tmpe-flight.*')))
+            with (run_dir / 'flight_audit.csv').open(newline='') as stream:
+                rows = list(csv.DictReader(stream))
+            with (run_dir / 'run_inputs.csv').open(newline='') as stream:
+                inputs = {row['parameter']: row for row in csv.DictReader(stream)}
+
+        self.assertIn('Animation declined.', output.getvalue())
+        self.assertIn('0.2 + 0.3 + 0.4 = 0.9 s', output.getvalue())
+        self.assertNotIn('Starting animation.', output.getvalue())
+        self.assertEqual(inputs['Show animation']['value'], 'No')
+        self.assertEqual(inputs['Aircraft mass']['source'], 'Interactive scenario review')
+        self.assertEqual(len(rows), 21)
+        first = rows[0]
+        for key, expected in (
+            ('north_distance_m', 10), ('east_distance_m', 20), ('height_agl_m', 100),
+            ('north_velocity_mps', 24), ('east_velocity_mps', 2), ('vertical_velocity_mps', 1),
+            ('roll_attitude_deg', 1), ('pitch_attitude_deg', 2), ('heading_deg', 3),
+            ('body_p_rad_s', math.radians(1)), ('body_q_rad_s', math.radians(2)), ('body_r_rad_s', math.radians(3)),
+            ('mass_kg', 6000), ('left_rotor_rpm', 550), ('rotor_baseline_ct', .011),
+            ('left_nacelle_deg', 88), ('air_density_kg_m3', 1.18), ('temperature_c', 12),
+            ('wind_speed_mps', 3), ('wind_from_deg', 270), ('flap_deg', 20), ('flaperon_deg', 12.5),
+        ):
+            self.assertAlmostEqual(float(first[key]), expected, msg=key)
+        self.assertEqual(float(rows[-1]['left_nacelle_deg']), 15)
+        self.assertEqual(rows[-1]['phase'], 'Phase 2')
+        self.assertAlmostEqual(float(rows[-1]['simulation_time_s']), .9)
 
     def test_missing_drag_file_keeps_lift_lookup_and_labels_drag_assumption(self):
         with tempfile.TemporaryDirectory() as directory:

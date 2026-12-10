@@ -33,33 +33,42 @@ LOOKUP_FIELDS = tuple(
     for coefficient in ('cl', 'cd')
     for field in ('kind', 'source', 'csv', 'rows', 'mach_band', 'interpolation', 'reason')
 )
+ROTOR_SETTING_FIELDS = (
+    'rotor_baseline_ct', 'rotor_baseline_ct_status', 'rotor_baseline_ct_source', 'rotor_baseline_thrust_n',
+    *(f'{side}_rotor_rpm{suffix}' for side in ('left', 'right') for suffix in ('', '_status', '_source')),
+)
 HISTORY_FIELDS = (
-    *STATE_FIELDS, 'left_rotor_t_n', 'right_rotor_t_n',
+    *STATE_FIELDS, 'mass_kg', *ROTOR_SETTING_FIELDS,
+    'left_rotor_t_n', 'right_rotor_t_n',
     'left_rotor_h_n', 'left_rotor_y_n', 'right_rotor_h_n', 'right_rotor_y_n',
-    'wing_alpha_deg', 'cl', 'cd', 'lift_n', 'drag_n', *BALANCE_FIELDS,
+    'flap_deg', 'flaperon_deg', 'wing_alpha_deg', 'cl', 'cd', 'lift_n', 'drag_n', *BALANCE_FIELDS,
     'trajectory_status', 'attitude_response_status', 'attitude_response_source',
     'left_hy_integration_status', 'right_hy_integration_status',
     *ROTOR_FORCE_FIELDS, 'aero_status', 'cl_lookup_kind', 'cd_lookup_kind',
     'cl_lookup_source', 'cd_lookup_source', 'aero_reason',
 )
 AERO_FIELDS = (
-    'air_density_kg_m3', 'body_u_mps', 'body_v_mps', 'body_w_mps', 'airspeed_mps', 'mach', 'q_pa',
+    'air_density_kg_m3', 'temperature_c', 'wind_speed_mps', 'wind_from_deg',
+    'body_u_mps', 'body_v_mps', 'body_w_mps', 'airspeed_mps', 'mach', 'q_pa',
     'flap_deg', 'flaperon_deg', 'beta_m_deg', 'table_mast_deg', 'wing_alpha_deg',
     'cl', 'cd', 'lift_n', 'drag_n', *LOOKUP_FIELDS,
 )
 ROTOR_FIELDS = (
     'air_density_kg_m3', 'body_u_mps', 'body_v_mps', 'body_w_mps',
     'body_p_rad_s', 'body_q_rad_s', 'body_r_rad_s',
-    'left_nacelle_deg', 'right_nacelle_deg', 'left_rotor_rpm', 'right_rotor_rpm', *ROTOR_FORCE_FIELDS,
+    'left_nacelle_deg', 'right_nacelle_deg', *ROTOR_SETTING_FIELDS, *ROTOR_FORCE_FIELDS,
 )
 DIAGNOSTIC_FIELDS = (
-    'run_status', 'run_stop_reason', 'requested_phase_duration_s', 'completed_phase_duration_s',
+    'run_status', 'run_stop_reason', 'requested_run_duration_s', 'completed_run_duration_s',
+    'requested_phase_duration_s', 'completed_phase_duration_s',
     'run_assumptions', 'trajectory_status', 'attitude_response_status', 'attitude_response_source',
     'excluded_loads', 'body_rate_geometry_blocker', 'hub_geometry_status', 'hub_geometry_source',
     'rotor_flow_status', 'rotor_flow_source', 'rotor_flow_assumptions', 'assumed_hy_input_fields',
     'left_hy_integration_status', 'right_hy_integration_status',
-    *ROTOR_FORCE_FIELDS, 'wing_alpha_status', 'wing_alpha_source',
+    *(f'{side}_nasa_rotor_{axis}_first_blockers' for side in ('left', 'right') for axis in ('h', 'y')),
+    *ROTOR_SETTING_FIELDS, *ROTOR_FORCE_FIELDS, 'wing_alpha_status', 'wing_alpha_source',
     'rotor_flow_correction_status', 'rotor_flow_correction_reason',
+    'wing_pylon_lookup_query', 'wing_pylon_lookup_status',
     'aero_status', 'aero_source', 'aero_reason', 'wing_assumptions', *LOOKUP_FIELDS,
 )
 INPUT_FIELDS = ('run_id', 'group', 'parameter', 'value', 'units', 'status', 'source', 'reason')
@@ -81,11 +90,13 @@ def diagnostic_row(trace, row):
     assumed_hy_inputs = (
         field.removesuffix('_source') for field, source in row.items()
         if field.startswith(('left_in_plane_', 'right_in_plane_')) and field.endswith('_source')
-        and source and 'assum' in source.lower()
+        and source and 'assum' in source.lower() and row.get(field.removesuffix('_source')) is not None
     )
     phase = row['phase']
     return dict(
         row, run_status=trace['transition_status'], run_stop_reason=trace['transition_reason'],
+        requested_run_duration_s=sum(trace['phase_durations'].values()),
+        completed_run_duration_s=trace['frames'][-1]['simulation_time_s'],
         requested_phase_duration_s=trace['phase_durations'][phase],
         completed_phase_duration_s=trace['phase_elapsed'][phase],
         run_assumptions=' | '.join(trace['assumptions']),
@@ -98,6 +109,8 @@ def write_run_records(trace, inputs, output_root=Path('output'), *, audit_copy=N
 
     The trace provides phase-local times and contains both evaluations at shared
     phase boundaries. Each report joins to the audit on run_id and sample_index.
+    Net force and acceleration columns give the free-flight balance before runway
+    support. The positive upward reaction is in ground_support_n.
     Inputs are records with parameter, value, units, source, and status fields.
     """
     output_root = Path(output_root).expanduser().resolve()

@@ -6,24 +6,41 @@ Educational Python prototype that integrates an XV-15 takeoff, nacelle transitio
 
 ```bash
 python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py'
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --wind-speed 4 --wind-from 270
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --non-interactive --no-animate --wind-speed 4 --wind-from 270
 python3 -m unittest discover -s tests -v
 ```
 
-- The default run takes no inputs. Phase 1 lasts 10 seconds, transition lasts 12 seconds, and Phase 2 lasts 20 seconds for 42 seconds total. Defaults are calm air at 1.225 kg/m³ and 15 °C, with 40° flap and 25° flaperon.
-- To vary conditions, use `--air-density` (kg/m³), `--temperature` (°C), `--wind-speed` (m/s), `--wind-from` (degrees), `--dt` (seconds), or `--transition-flaps FLAP:FLAPERON` (degrees).
-- The simulation and CSV audit use the Python 3 standard library. Use `--transition-audit PATH.csv` to choose where the per-step audit is written.
-- The animation opens automatically after a completed run with an interactive Matplotlib backend. Without a graphical display, TMPE saves `output/tmpe-flight.gif` with Matplotlib and Pillow or `output/tmpe-flight.html` if those libraries are unavailable. Use `--animation-export PATH.gif` to choose a GIF destination.
+TMPE shows the scenario before calculating. Accept the reviewed values with Enter at **Edit run inputs? [y/N]**, or answer Yes to edit them individually. Enter at any input prompt keeps its current value. The default flight starts stationary and level on the runway with calm air at 1.225 kg/m³ and 15 °C, 5,896.70081 kg mass, 565 RPM, baseline CT 0.0102, and 40° flap / 25° flaperon. Phase 1 lasts 10 seconds, transition ramps both nacelles from 90° to 0° over 12 seconds, and Phase 2 lasts 20 seconds. The total is 42 seconds.
+
+- **Animation.** The **Show the animation after the simulation? [Y/n]** prompt defaults to Yes. `--animate` and `--no-animate` set the choice directly. `--non-interactive` accepts the reviewed inputs and uses the animation default unless an animation flag is given. TMPE saves the reports before opening the animation or saving `tmpe-flight.html` in the run folder on a headless system. The interactive player starts at 0.5× and offers speeds from 0.25× to 4×. Use `--animation-export PATH.html` or `--animation-export PATH.gif` for an explicit export. GIF export uses Matplotlib and Pillow.
+- **Weather and timing.** Use `--air-density` (kg/m³), `--temperature` (°C), `--wind-speed` (m/s), `--wind-from` (degrees clockwise from north), `--phase1-duration`, `--conversion-duration`, `--phase2-duration`, or `--dt` (seconds).
+- **Initial state and aircraft.** Use `--start-position N:E:AGL` (m), `--start-velocity N:E:UP` (m/s), `--start-attitude ROLL:PITCH:HEADING` (degrees), `--start-rates P:Q:R` (degrees/s), `--mass-kg`, `--rotor-rpm`, `--rotor-ct`, `--nacelle-start`, `--nacelle-end`, or `--transition-flaps FLAP:FLAPERON` (degrees). Flap pairs are `0:0`, `20:12.5`, `40:25`, and `75:47`.
 - Use `--check-nasa-wing-lookup` to check an exact CL/CD point or `--trim-benchmark` to run the isolated GTRS trim comparison.
+
+## Run records
+
+Each run writes a unique `output/tmpe_run_<UTC timestamp>_<id>/` folder. Use `--output-dir` to change the parent directory or `--transition-audit PATH.csv` to save an additional copy of the audit. The terminal shows phase checkpoints and source notes. CSVs retain the evaluated samples with units in the column names and separate source and status fields.
+
+| File | Contents |
+| --- | --- |
+| `run_inputs.csv` | Reviewed inputs, units, sources, and assumptions |
+| `flight_audit.csv` | Complete per-timestep record |
+| `phase_1_history.csv`, `transition_history.csv`, `phase_2_history.csv` | Phase state, loads, and coefficient histories |
+| `aerodynamic_lookup.csv` | AoA, Mach, CL/CD table matches and fallbacks, wing lift and drag |
+| `rotor_hy.csv` | Rotor forces, mast-axis H/Y, and operating inputs |
+| `blockers_assumptions_status.csv` | Assumptions, source and status fields, and information on unavailable calculations |
+
+Join timestep files by `run_id` and `sample_index`. Shared phase boundaries have an entry for each phase with the same integrated state. CSV generation runs independently of the animation choice.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    A[Initial aircraft state] --> B[10 s helicopter takeoff]
-    B --> C[12 s nacelle transition]
-    C --> D[20 s forward flight]
-    D --> E[Recorded states, audit, and animation]
+    A[Reviewed initial aircraft state] --> B[Helicopter takeoff]
+    B --> C[Nacelle transition]
+    C --> D[Forward flight]
+    D --> E[Terminal checkpoints and CSV records]
+    E --> F[Optional animation]
 ```
 
 - Position, velocity, attitude, and body rates carry through both phase boundaries. The nacelles rotate during transition while the aircraft state advances.

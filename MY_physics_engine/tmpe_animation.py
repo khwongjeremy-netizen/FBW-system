@@ -28,6 +28,8 @@ STYLES = {
     'unavailable': (MUTED, '-'),
 }
 BOUNDARY_HOLD_S = .65
+DEFAULT_PLAYBACK_SPEED = .5
+PLAYBACK_SPEEDS = (.25, .5, .75, 1, 1.5, 2, 3, 4)
 SCENE_RECT = (.081, .374, .555, .475)
 FIGURE_SIZE = (14.0, 8.4)
 DEFAULT_EXPORT_PATH = Path(__file__).resolve().parents[1] / 'output' / 'tmpe-flight.gif'
@@ -501,7 +503,8 @@ class PlaybackControls:
         self.play = Button(figure.add_axes((.052, .039, .082, .043)), 'Play', color=PANEL, hovercolor=GRID)
         self.reset = Button(figure.add_axes((.144, .039, .079, .043)), 'Reset', color=PANEL, hovercolor=GRID)
         self.speed = Slider(figure.add_axes((.326, .045, .202, .030)), 'Playback speed',
-                            .25, 4, valinit=1, valstep=(.25, .5, 1, 1.5, 2, 3, 4),
+                            PLAYBACK_SPEEDS[0], PLAYBACK_SPEEDS[-1], valinit=DEFAULT_PLAYBACK_SPEED,
+                            valstep=PLAYBACK_SPEEDS,
                             valfmt='%g×', color=CYAN, track_color=GRID, initcolor=MUTED)
         for label in (self.play.label, self.reset.label, self.speed.label, self.speed.valtext):
             label.set(color=WHITE, fontsize=9)
@@ -574,7 +577,7 @@ def export_gif(trace, export_path):
     times = {i * interval for i in range(int(timeline.duration / interval) + 1)}
     times.update(timeline.offsets[i] for bounds in timeline.phase_ranges.values() for i in bounds)
     times = sorted(t for t in times if t < timeline.duration)
-    durations = [max(10, round((end - start) * 100) * 10)
+    durations = [max(10, round((end - start) * 100 / DEFAULT_PLAYBACK_SPEED) * 10)
                  for start, end in zip(times, [*times[1:], timeline.duration])]
     images = []
     for playback_time in times:
@@ -596,7 +599,7 @@ def export_gif(trace, export_path):
 
 
 def export_html(trace, path):
-    """Save a standalone browser player when the GIF libraries are unavailable."""
+    """Save a standalone browser player with adjustable playback speed."""
     timeline = PlaybackTimeline(trace['frames'])
     frames = []
     for offset, frame in zip(timeline.offsets, timeline.frames):
@@ -613,6 +616,7 @@ def export_html(trace, path):
                     for side in ('left', 'right')],
         ))
     data = dict(frames=frames, duration=timeline.duration, mastScale=rotor_force_scale(timeline.frames),
+                defaultSpeed=DEFAULT_PLAYBACK_SPEED, speedOptions=PLAYBACK_SPEEDS,
                 note=' '.join(trace.get('assumptions', ())))
     template = Path(__file__).with_name('tmpe_animation_player.html').read_text(encoding='utf-8')
     payload = json.dumps(data, allow_nan=False, separators=(',', ':')).replace('<', '\\u003c')
@@ -647,20 +651,21 @@ def display_animation(trace):
         plt.close(figure)
 
 
-def show_animation(trace, *, export_path=None, display=True):
-    """Start playback automatically, or save it when display is unavailable."""
+def show_animation(trace, *, export_path=None, display=True, default_export_path=None):
+    """Start playback or save it to the requested or default location."""
+    fallback = DEFAULT_EXPORT_PATH if default_export_path is None else default_export_path
     path = None if export_path is None else save_animation(trace, export_path)
     if display:
         try:
             if display_animation(trace):
                 return path
         except ImportError:
-            path = path or save_animation(trace, DEFAULT_EXPORT_PATH)
+            path = path or save_animation(trace, fallback)
             if path.suffix.lower() == '.html':
                 display_html(path)
         except (OSError, RuntimeError):
             pass
-    return path or save_animation(trace, DEFAULT_EXPORT_PATH)
+    return path or save_animation(trace, fallback)
 
 
 def display_html(path):
@@ -686,10 +691,13 @@ def save_animation(trace, export_path):
     path = Path(export_path).expanduser().resolve()
     if path.suffix.lower() == '.html':
         path = export_html(trace, path)
-    else:
+    elif path.suffix.lower() == '.gif':
         try:
             path = export_gif(trace, path)
         except ImportError:
             path = export_html(trace, path.with_suffix('.html'))
-    print(f'Animation saved — {path}')
+    else:
+        raise ValueError('Animation export requires an .html or .gif output path.')
+    speed_note = f' (fixed {DEFAULT_PLAYBACK_SPEED:g}× playback)' if path.suffix.lower() == '.gif' else ''
+    print(f'Animation saved — {path}{speed_note}')
     return path
