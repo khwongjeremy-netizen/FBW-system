@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TMPE flight playback</title>
+<style>
+  :root { color-scheme: dark; background: #09131c; color: #eaf5f8; font: 16px system-ui, sans-serif; }
+  main { max-width: 1060px; margin: 1.5rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.5rem; margin: 0 0 0.5rem; }
+  p { margin: 0.5rem 0; }
+  canvas { width: 100%; display: block; margin: 0.75rem 0; background: #101f29; }
+  .controls { display: flex; gap: 0.75rem; align-items: center; }
+  input { flex: 1; accent-color: #62e5e0; }
+  #note, #loads { color: #a7bbc6; font-size: 0.9rem; }
+</style>
+<main>
+  <h1>TMPE flight playback</h1>
+  <p id="clock"></p>
+  <canvas width="1060" height="420" aria-label="Flight path, side-view airframe, forces, and mast axes"></canvas>
+  <div class="controls">
+    <button type="button" id="play">Pause</button>
+    <input id="seek" type="range" min="0" step="0.01" value="0" aria-label="Playback time">
+  </div>
+  <p id="state"></p>
+  <p id="loads"></p>
+  <p id="note"></p>
+</main>
+<script type="application/json" id="flight-data">/* TMPE PLAYBACK DATA */</script>
+<script>
+  const {frames, duration, mastScale, note} = JSON.parse(document.getElementById('flight-data').textContent);
+  const ctx = document.querySelector('canvas').getContext('2d');
+  const play = document.getElementById('play');
+  const seek = document.getElementById('seek');
+  const color = {calculated: '#62e5e0', assumed: '#ffc57c', illustrative: '#ffc57c', prescribed: '#aeb7ff'};
+  seek.max = duration;
+  document.getElementById('note').textContent = note;
+
+  let minX = 0, maxX = 0, minZ = 0, maxZ = 0, peak = 1;
+  for (const frame of frames) {
+    const [x, , z] = frame.position;
+    if (x !== null && z !== null) {
+      minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+      minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+    }
+    for (const force of frame.forces) peak = Math.max(peak, Math.abs(force.value_n || 0));
+  }
+  const scaleX = 450 / Math.max(10, maxX - minX), scaleZ = 240 / Math.max(10, maxZ - minZ);
+  const project = (x, z) => [310 + (x - (minX + maxX) / 2) * scaleX,
+                            220 - (z - (minZ + maxZ) / 2) * scaleZ];
+  const angle = degrees => (degrees ?? 0) * Math.PI / 180;
+  const fmt = (value, units) => value === null ? 'unavailable' : `${value.toFixed(1)} ${units}`;
+
+  function line(points, stroke, width = 1) {
+    ctx.beginPath();
+    ctx.moveTo(...points[0]);
+    for (const point of points.slice(1)) ctx.lineTo(...point);
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = width;
+    ctx.stroke();
+  }
+
+  function label(text, x, y, fill = '#eaf5f8') {
+    ctx.fillStyle = fill;
+    ctx.fillText(text, x, y);
+  }
+
+  function arrow(x, y, dx, dy, status) {
+    const length = Math.hypot(dx, dy);
+    if (length < 1) return;
+    const stroke = color[status] || '#a7bbc6';
+    const tip = [x + dx, y + dy], wing = Math.min(0.4, 6 / length);
+    line([[x, y], tip], stroke, 1.5);
+    line([[tip[0] - wing * (dx + dy / 2), tip[1] - wing * (dy - dx / 2)], tip,
+          [tip[0] - wing * (dx - dy / 2), tip[1] - wing * (dy + dx / 2)]], stroke, 1.5);
+  }
+
+  function drawAircraft(frame, x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(-angle(frame.attitude[0]));
+    line([[-30, 2], [-32, -8], [-27, -8], [-18, -1], [-7, -4], [17, -4],
+          [31, 2], [15, 6], [-15, 6], [-30, 2]], '#eaf5f8', 1.5);
+    for (const [i, root] of [-9, 8].entries()) {
+      if (frame.nacelles[i] === null) continue;
+      ctx.save();
+      ctx.translate(root, -3);
+      ctx.rotate(-angle(frame.nacelles[i]));
+      line([[0, 0], [9, 0]], '#eaf5f8', 2);
+      line([[9, -7], [9, 7]], '#eaf5f8');
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function forceText(force) {
+    const value = fmt(force.value_n, 'N');
+    return force.value_n === null ? `${force.label} ${value}` : `${force.label} ${value} ${force.status.toUpperCase()}`;
+  }
+
+  function drawMast(rotor, i, nacelle) {
+    const x = 721 + 207 * i, y = 136;
+    label(`${['Left', 'Right'][i]} rotor  ·  ${fmt(nacelle, '°')}`, x - 57, 61);
+    if (rotor.axes) {
+      const [h, lateral, t] = rotor.axes;
+      for (const [axis, name] of [[h, '+Xₘ'], [t, '+Zₘ']]) {
+        const dx = -axis[0], dy = -axis[2];
+        line([[x - 38 * dx, y - 38 * dy], [x + 42 * dx, y + 42 * dy]], '#a7bbc6');
+        label(name, x + 49 * dx - 7, y + 49 * dy + 4);
+      }
+      if (mastScale && rotor.h.value_n !== null) {
+        const length = 39 * rotor.h.value_n / mastScale;
+        arrow(x, y, length * h[0], length * h[2], rotor.h.status);
+      }
+      const side = Math.sign(lateral[1]);
+      line([[x - 38, 220], [x + 38, 220]], '#a7bbc6');
+      label('+Yₘ', x + 58 * side - 9, 224);
+      if (mastScale && rotor.y.value_n !== null) {
+        arrow(x, 220, 39 * rotor.y.value_n * lateral[1] / mastScale, 0, rotor.y.status);
+      }
+    }
+    for (const [axis, force] of [rotor.h, rotor.y].entries()) {
+      const top = 253 + 47 * axis;
+      label(forceText(force), x - 83, top, color[force.status]);
+      if (force.source) {
+        ctx.font = '10px system-ui';
+        label(force.source, x - 83, top + 17, '#a7bbc6');
+        ctx.font = '13px system-ui';
+      }
+    }
+  }
+
+  function render(time) {
+    seek.value = time;
+    const index = frames.findLastIndex(frame => frame.offset <= time);
+    const frame = frames[index];
+    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    ctx.font = '13px system-ui';
+    const ground = project(0, 0)[1];
+    line([[20, ground], [606, ground]], '#50636f');
+    line([[613, 12], [613, 408]], '#50636f');
+    label('Side view · distance and height', 20, 27);
+    label('Ground', 20, ground - 7, '#a7bbc6');
+    label('Rotor mast axes · H along −Xₘ, Y along +Yₘ', 628, 27);
+    const path = frames.slice(0, index + 1)
+      .filter(sample => sample.position[0] !== null && sample.position[2] !== null)
+      .map(sample => project(sample.position[0], sample.position[2]));
+    if (path.length) {
+      line(path, '#62e5e0');
+      const [x, y] = path[path.length - 1];
+      drawAircraft(frame, x, y);
+      for (const force of frame.forces) {
+        if (!force.direction || !force.value_n) continue;
+        const [dx, dz] = force.direction;
+        const size = 62 * force.value_n / peak;
+        const anchor = {left: -9, right: 8, center: 0, wing: 14}[force.anchor] || 0;
+        arrow(x + anchor, y, size * dx, -size * dz, force.status);
+      }
+    }
+    frame.rotors.forEach((rotor, i) => drawMast(rotor, i, frame.nacelles[i]));
+    const [pitch, roll, heading] = frame.attitude;
+    const rollAngle = angle(roll);
+    line([[527, 46], [589, 46]], '#50636f');
+    const dx = 25 * Math.cos(rollAngle), dy = 25 * Math.sin(rollAngle);
+    if (roll !== null) line([[558 - dx, 46 - dy], [558 + dx, 46 + dy]], '#eaf5f8', 1.5);
+    label('Roll view', 533, 77, '#a7bbc6');
+    const phase = frame.phase === 'Conversion' ? 'Transition' : frame.phase;
+    document.getElementById('clock').textContent = `${phase} · ${frame.time.toFixed(2)} s simulated`;
+    document.getElementById('state').textContent = [
+      `Position ${frame.position.map(x => fmt(x, 'm')).join(' / ')}`,
+      `Velocity ${frame.velocity.map(x => fmt(x, 'm/s')).join(' / ')}`,
+      `Pitch ${fmt(pitch, '°')} · Roll ${fmt(roll, '°')} · Heading ${fmt(heading, '°')}`,
+      `Wing AoA ${fmt(frame.wing_alpha, '°')}`
+    ].join('   |   ');
+    document.getElementById('loads').textContent = frame.forces.map(force =>
+      forceText(force) + (force.source ? ` (${force.source})` : '')).join('   ·   ');
+  }
+
+  let playing = true, time = 0, last = performance.now();
+  function tick(now) {
+    if (playing) {
+      time = Math.min(duration, time + (now - last) / 1000);
+      render(time);
+      if (time >= duration) { playing = false; play.textContent = 'Play'; }
+    }
+    last = now;
+    requestAnimationFrame(tick);
+  }
+  play.addEventListener('click', () => {
+    if (time >= duration) time = 0;
+    playing = !playing;
+    play.textContent = playing ? 'Pause' : 'Play';
+  });
+  seek.addEventListener('input', () => { time = Number(seek.value); render(time); });
+  render(0);
+  requestAnimationFrame(tick);
+</script>
+</html>

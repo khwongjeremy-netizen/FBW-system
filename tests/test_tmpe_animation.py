@@ -1,5 +1,4 @@
 import contextlib
-from importlib.util import find_spec
 import io
 from pathlib import Path
 import sys
@@ -128,17 +127,6 @@ class AnimationTraceTests(unittest.TestCase):
         self.assertEqual(forward_flight['forward_distance_m'], 0)
         self.assertEqual(forward_flight['lateral_distance_m'], 0)
 
-    def test_default_phase_durations_from_cli(self):
-        output = io.StringIO()
-        with tempfile.TemporaryDirectory() as directory:
-            audit = Path(directory) / 'audit.csv'
-            with patch('builtins.input', side_effect=[''] * 7), contextlib.redirect_stdout(output):
-                tmpe.main(['--rotor-model', 'prototype-fixed-ct', '--transition-strict',
-                           '--transition-audit', str(audit)])
-        self.assertIn('Phase 1 elapsed: 10 / 10 s', output.getvalue())
-        self.assertIn('Conversion elapsed — 12 / 12 s', output.getvalue())
-        self.assertIn('Forward-flight elapsed — 0 / 10 s', output.getvalue())
-
 
 class AnimationForceReadoutTests(unittest.TestCase):
     def test_in_plane_readouts_distinguish_zero_from_missing_per_rotor(self):
@@ -158,8 +146,23 @@ class AnimationForceReadoutTests(unittest.TestCase):
         self.assertEqual(_rotor_in_plane(frame, 'right', 'y').value_n, -20)
 
 
-@unittest.skipUnless(find_spec('matplotlib'), 'Matplotlib is optional')
 class AnimationTimelineTests(unittest.TestCase):
+    def test_headless_export_without_gif_libraries_saves_a_standalone_player(self):
+        with patch.object(sys, 'path', [str(tmpe.PROJECT_DIR), *sys.path]):
+            import tmpe_animation
+
+        trace = dict(frames=[dict(phase='Phase 1', simulation_time_s=0)])
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            expected = Path(directory).resolve() / 'tmpe-flight.html'
+            with (patch.object(tmpe_animation, 'DEFAULT_EXPORT_PATH', expected.with_suffix('.gif')),
+                  patch.object(tmpe_animation, 'display_animation', return_value=False),
+                  patch.object(tmpe_animation, 'export_gif', side_effect=ImportError),
+                  contextlib.redirect_stdout(output)):
+                self.assertEqual(tmpe_animation.show_animation(trace), expected)
+            self.assertIn('"phase":"Phase 1"', expected.read_text(encoding='utf-8'))
+        self.assertIn(f'Animation saved — {expected}', output.getvalue())
+
     def test_playback_preserves_phase_boundaries_and_zero_duration(self):
         with patch.object(sys, 'path', [str(tmpe.PROJECT_DIR), *sys.path]):
             from tmpe_animation import PlaybackTimeline

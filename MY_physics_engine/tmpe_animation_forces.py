@@ -102,7 +102,7 @@ def _phase2_thrust(frame, side):
     status = frame.get(prefix + 't_status')
     if source.startswith('Held Phase 1 axial thrust'):
         source = 'Held Phase 1 axial thrust'
-    elif source:
+    elif source and not frame.get('integrated'):
         source = 'Rotor operating point'
     reason = '' if finite(value) else (frame.get(prefix + 't_reason') or frame.get('first_force_blocker') or '')
     return _readout(f'{side.title()} thrust', value, direction, status, source=source, reason=reason, anchor=side)
@@ -122,7 +122,16 @@ def _wing_readout(frame, load, coefficient):
             angle = math.radians(frame['gamma_deg'])
             sine, cosine = math.sin(angle), math.cos(angle)
             direction = (-sine, cosine) if load == 'lift' else (-cosine, -sine)
-    if kind == 'illustrative constant':
+    lookup_status = frame.get('wing_pylon_lookup_status')
+    aero_status = frame.get('aero_status')
+    if frame.get('integrated'):
+        source = frame.get(f'{coefficient}_lookup_source') or ''
+        if kind in ('exact', 'interpolated'):
+            source = f'NASA table · {kind}'
+        elif kind.startswith('assumed '):
+            source = kind.removeprefix('assumed ').capitalize()
+        aero_status = lookup_status = kind
+    elif kind == 'illustrative constant':
         source = f'Illustrative constant {coefficient.upper()}'
     elif kind.startswith('user table '):
         source = f'User table · {kind.removeprefix("user table ")}'
@@ -134,15 +143,15 @@ def _wing_readout(frame, load, coefficient):
     # overall aero status is unavailable. Retain the selected lookup basis.
     reason = '' if finite(value) else (frame.get(f'{coefficient}_lookup_reason') or frame.get('aero_first_blocker')
                                        or frame.get('aero_reason') or frame.get('wing_freestream_reason') or '')
-    return _readout(f'Wing {load}', value, direction, frame.get('aero_status'), frame.get('wing_pylon_lookup_status'),
+    return _readout(f'Wing {load}', value, direction, aero_status, lookup_status,
                     kind, source=source, reason=reason, anchor='wing')
 
 
 def force_readouts(frame):
     """Return only the loads relevant to the current phase's side view."""
-    if frame['phase'] == 'Conversion':
+    if frame['phase'] == 'Conversion' and not frame.get('integrated'):
         return ()
-    if frame['phase'] == 'Phase 1':
+    if frame['phase'] == 'Phase 1' and not frame.get('integrated'):
         left, right = (_phase1_thrust(frame, side) for side in SIDES)
         balance = frame.get('balance', {})
         net = balance.get('net_vertical_force_n')
@@ -154,7 +163,8 @@ def force_readouts(frame):
                             reason=balance.get('reason', '') if not finite(net) else '')
         return left, right, weight, net_load
 
-    weight = _readout('Weight', frame.get('aircraft_weight_n'), (0.0, -1.0), source=WEIGHT_SOURCE,
+    weight = _readout('Weight', frame.get('aircraft_weight_n'), (0.0, -1.0), frame.get('weight_status'),
+                      source=frame.get('weight_source') or WEIGHT_SOURCE,
                       reason=frame.get('first_force_blocker', '') if frame.get('aircraft_weight_n') is None else '')
     return (*(_phase2_thrust(frame, side) for side in SIDES), weight,
             _wing_readout(frame, 'lift', 'cl'), _wing_readout(frame, 'drag', 'cd'))
@@ -162,7 +172,7 @@ def force_readouts(frame):
 
 def _rotor_in_plane(frame, side, axis):
     label = axis.upper()
-    if frame['phase'] != 'Phase 2':
+    if frame['phase'] != 'Phase 2' and not frame.get('integrated'):
         if frame['phase'] == 'Phase 1':
             reason = 'Vertical-only force model'
         elif frame.get('conversion_status') == 'BLOCKED':
@@ -175,7 +185,9 @@ def _rotor_in_plane(frame, side, axis):
     source = frame.get(prefix + '_source') or ''
     status = frame.get(prefix + '_status')
     reason = frame.get(prefix + '_reason') or frame.get('first_force_blocker') or ''
-    if source.startswith('NASA CR-166536'):
+    if frame.get('integrated') and status and ('ILLUSTRATIVE' in status or 'ASSUMED' in status):
+        status, source = 'ASSUMED', 'CR-166536 equations · assumed inputs'
+    elif source.startswith('NASA CR-166536'):
         source = 'NASA mast rotation'
     elif source and status == 'PROVIDED':
         source = 'Supplied load'
@@ -184,7 +196,8 @@ def _rotor_in_plane(frame, side, axis):
 
 def rotor_force_scale(frames):
     """Largest absolute H/Y magnitude in the run, with one scale for both sides."""
-    return max((abs(value) for frame in frames if frame['phase'] == 'Phase 2' for side in SIDES for axis in 'hy'
+    return max((abs(value) for frame in frames if frame['phase'] == 'Phase 2' or frame.get('integrated')
+                for side in SIDES for axis in 'hy'
                 if finite(value := frame.get(f'{side}_rotor_{axis}_n'))), default=0.0)
 
 
@@ -217,7 +230,7 @@ def _inset_readout(ax, x, y, load):
     if load.value_n is None:
         text, detail, color = f'{load.label} unavailable', load.reason, MUTED
     else:
-        text = f'{load.label} {_format_force(load.value_n)} N · {load.status}'
+        text = f'{load.label} {_format_force(load.value_n)} N · {load.status.upper()}'
         detail, color = load.source, AMBER if load.status in ('assumed', 'illustrative') else CYAN
     detail = wrap(detail, width=30, max_lines=2, placeholder='…')
     ax.text(x, y, text, color=color, size=8.1, va='top')
@@ -227,7 +240,7 @@ def _inset_readout(ax, x, y, load):
 def _draw_mast(ax, frame, side, cx, h, y, force_scale_n):
     angle = frame.get(f'{side}_nacelle_deg')
     axes = frame.get(f'{side}_mast_force_axes_body')
-    axes_available = axes is not None and axes[0] is not None and axes[2] is not None
+    axes_available = axes is not None and all(axis is not None for axis in axes)
     t_axis = axes[2] if axes_available else frame.get(f'{side}_mast_axis_body')
     if t_axis is None:
         ax.text(cx, 2.62, 'Mast orientation\nunavailable', color=MUTED, size=8, ha='center', va='center')
@@ -297,7 +310,7 @@ def draw_rotor_inset(ax, frame, *, force_scale_n=None):
         _inset_readout(ax, cx - 1.73, .64, y)
 
 
-def draw_wind(ax, wind_ned, speed, from_deg, phase):
+def draw_wind(ax, wind_ned, speed, from_deg, phase, *, integrated=False):
     """Draw TMPE's true-north wind input and its direction of travel."""
     _panel(ax, 8, 2.4)
     cx, cy, radius = 1.1, 1.11, .69
@@ -323,8 +336,8 @@ def draw_wind(ax, wind_ned, speed, from_deg, phase):
             ax.plot(cx, cy, marker='o', color=CYAN, markersize=4)
             caption = 'Calm wind input'
     ax.text(2.35, 1.8, title, color=WHITE, size=9.4, weight='bold', va='top')
-    if phase == 'Phase 1':
+    if phase == 'Phase 1' and not integrated:
         caption = '\n'.join(filter(None, (caption, 'not included in this Phase 1 force calculation')))
-    elif phase == 'Conversion':
+    elif phase == 'Conversion' and not integrated:
         caption = '\n'.join(filter(None, (caption, 'Nacelle schedule only')))
     ax.text(2.35, 1.26, caption, color=MUTED, size=8.0, va='top', linespacing=1.32)

@@ -45,8 +45,9 @@ def calculate_xv15_inflow_distribution(mu, beta_f_rad, *, coefficients=None):
             or not 0 <= mul0 <= muh1):
         return None, 'Requires a finite sideslip, nonnegative μ and ordered nonnegative breakpoints'
 
-    low_speed = kmusf + (kmu1 - kmusf) * abs(math.cos(beta_f_rad)**3)
+    low_speed_slope = kmusf + (kmu1 - kmusf) * abs(math.cos(beta_f_rad)**3)
     # At a breakpoint use the common limit of the adjacent branches on p. A-29.
+    low_speed = low_speed_slope * min(mu, mul0)
     increment = kmu2 * max(0, min(mu, muh1) - mul0)
     value = rotor_input_number(low_speed + increment)
     return value, '' if value is not None else 'Calculated K is nonfinite'

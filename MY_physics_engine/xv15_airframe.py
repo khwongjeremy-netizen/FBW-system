@@ -26,6 +26,7 @@ PITCH_COEFFICIENT = {
     (40, 25): (-0.110, -0.090, -0.060, -0.110, -0.170),
     (75, 47): (-0.115, -0.110, -0.080, -0.130, -0.190),
 }
+WING_PITCH_SOURCE = 'NASA CR-166536 pp. A-53, A-70–A-71 and B-51 Table 4-VIII; CR-166535 pp. I-7, I-9'
 
 # CR-166536 p. B-50, Tables 4-VI and 4-VII. Rates are per radian.
 ROLL_MAST_DEG = (0, 30, 60, 90)
@@ -73,6 +74,130 @@ def record_vector(audit, name, values, units):
         audit[f'{name}_{axis}_{units}'] = value
 
 
+def wing_fallback(polar, coefficient, alpha_rad, mast_deg, mach):
+    """Keep a covered AoA at the nearest report Mach boundary, if possible."""
+    tables = polar.lift_tables if coefficient == 'cl' else polar.drag_tables
+    masts = (mast_deg,) if mast_deg in (0, 90) else (0, 90)
+    boundaries = {bound for block in tables if block[2] in masts for bound in block[4]}
+    for boundary in sorted(boundaries, key=lambda value: (abs(mach - value), value)):
+        samples = tuple(polar.sample(tables, math.degrees(alpha_rad), mast, boundary)
+                        for mast in masts)
+        if any(sample is None for sample in samples):
+            continue
+        value = samples[0][0]
+        if len(samples) == 2:
+            value += (mast_deg / 90) * (samples[1][0] - value)
+        source = f'ASSUMED / Mach boundary {boundary:g} held at Mach {mach:.4g} ({polar.source} basis)'
+        return value, 'assumed Mach boundary', source
+
+    # Flat-plate approximation for uncovered AoA or missing report cells.
+    # The normal-force amplitude 1.8 and edge-on CD 0.04 are software-test
+    # constants. The fallback does not model flaps or compressibility.
+    normal = 1.8 * math.sin(alpha_rad)
+    value = (normal * math.cos(alpha_rad) if coefficient == 'cl'
+             else 0.04 + normal * math.sin(alpha_rad))
+    return value, 'assumed flat plate', 'ASSUMED / flat plate (normal-force amplitude 1.8, edge-on CD 0.04)'
+
+
+def integrated_wing_loads(polar, body_velocity, density, mast_deg, mach, rotor_flow=None):
+    """Evaluate coefficients and project wing loads for the current body airflow."""
+    u, v, w = body_velocity
+    chord_speed = math.hypot(u, w)
+    q_pa = 0.5 * density * chord_speed ** 2
+    flap, flaperon = polar.flap_pair
+    area = polar.reference_area_m2
+    pitch_coefficients = PITCH_COEFFICIENT.get(polar.flap_pair)
+    cm = interpolate(mast_deg, PITCH_MAST_DEG, pitch_coefficients) if pitch_coefficients else None
+    pitch_wind_nm = q_pa * area * WING_CHORD_M * cm if cm is not None else None
+    audit = dict(q_pa=q_pa, beta_m_deg=mast_deg, table_mast_deg=None, mach=mach,
+                 flap_deg=flap, flaperon_deg=flaperon, aero_reference_area_m2=area,
+                 aero_reference_area_source='181 ft² from NASA CR-166535 p. I-7',
+                 wing_freestream_area_m2=area, wing_pitch_wind_nm=pitch_wind_nm,
+                 wing_pitch_source=WING_PITCH_SOURCE,
+                 wing_pitch_status='CALCULATED PITCHING COEFFICIENT TERM' if cm is not None else 'ASSUMED ZERO',
+                 wing_force_basis='body', wing_pylon_lookup_query='NOT QUERIED',
+                 wing_pylon_lookup_status='NO CHORD-PLANE AIRFLOW',
+                 aero_status='ZERO CHORD-PLANE DYNAMIC PRESSURE', aero_reason='',
+                 cl_lookup_kind='unavailable', cd_lookup_kind='unavailable', cl=None, cd=None,
+                 wing_alpha_deg=None, wing_alpha_rad=None, fuselage_alpha_rad=None,
+                 fuselage_alpha_deg=None, rotor_flow_correction_rad=None,
+                 wing_cm=cm, lift_n=0.0, drag_n=0.0, wing_assumptions=())
+    lift = drag = pitch_moment = (0.0, 0.0, 0.0)
+    if chord_speed > 1e-9:
+        alpha = math.atan2(w, u)
+        beta = math.atan2(v, chord_speed)
+        assumptions = []
+        correction, correction_reason = None, 'Current rotor-flow inputs unavailable.'
+        if rotor_flow is not None:
+            correction, correction_audit, missing = polar.rotor_flow_correction(mast_deg, rotor_flow)
+            audit.update(correction_audit)
+            correction_reason = ', '.join(missing)
+        if correction is None:
+            correction_status = 'ASSUMED ZERO'
+            assumptions.append('ASSUMED / zero rotor-to-wing AoA correction')
+        elif rotor_flow.assumptions:
+            correction_status = 'CALCULATED / ASSUMED ROTOR INPUTS'
+            assumptions.append('ASSUMED / rotor-to-wing AoA correction uses rotor-model inputs')
+        else:
+            correction_status = 'CALCULATED FROM SOURCE-BACKED INPUTS'
+        wing_alpha = alpha - (correction if correction is not None else 0.0)
+        wing_alpha = math.atan2(math.sin(wing_alpha), math.cos(wing_alpha))
+        audit.update(fuselage_alpha_rad=alpha, fuselage_alpha_deg=math.degrees(alpha),
+                     wing_alpha_rad=wing_alpha, wing_alpha_deg=math.degrees(wing_alpha),
+                     alpha_deg=math.degrees(wing_alpha), wing_alpha_source=polar.wing_alpha_source,
+                     wing_alpha_status=('CURRENT BODY AOA / ASSUMED ZERO WAKE ANGLE' if correction is None
+                                        else 'CURRENT BODY AOA WITH ROTOR CORRECTION'),
+                     rotor_flow_correction_rad=correction,
+                     rotor_flow_correction_deg=math.degrees(correction) if correction is not None else None,
+                     rotor_flow_correction_status=correction_status,
+                     rotor_flow_correction_reason=correction_reason)
+        selected, reason = polar.evaluate(audit['wing_alpha_deg'], mast_deg, mach,
+                                          allow_partial=True, trace=audit)
+        if selected is None:
+            coefficients = [None, None]
+            lookup_status = 'NO DIRECT TABLE COEFFICIENTS'
+            source = ''
+        else:
+            coefficients, lookup_status, source, audit['table_mast_deg'] = selected
+        for index, name in enumerate(('cl', 'cd')):
+            if coefficients[index] is not None:
+                continue
+            value, kind, fallback_source = wing_fallback(polar, name, wing_alpha, mast_deg, mach)
+            coefficients[index] = value
+            audit[f'{name}_lookup_kind'] = kind
+            audit[f'{name}_lookup_source'] = fallback_source
+            assumptions.append(f'{name.upper()} {kind}')
+        if reason:
+            lookup_status += ' / ASSUMED FALLBACK'
+        if mast_deg <= 30:
+            assumptions.append('ASSUMED / full wing reference area where rotor-wake footprint is unavailable')
+        if cm is None:
+            assumptions.append('ASSUMED / zero wing pitching moment for uncovered flap or mast setting')
+        aero_status = 'ASSUMED / WING LOAD MODEL' if assumptions else 'REPORT TABLE / WING LOAD ESTIMATE'
+        cl, cd = coefficients
+        lift_n, drag_n = q_pa * area * cl, q_pa * area * cd
+        # The rotor correction changes the lookup coordinate. The dimensional
+        # freestream forces are projected along the uncorrected wind axes.
+        lift = wind_to_body((0.0, 0.0, -lift_n), alpha, beta)
+        drag = wind_to_body((-drag_n, 0.0, 0.0), alpha, beta)
+        if pitch_wind_nm is not None:
+            pitch_moment = wind_to_body((0.0, pitch_wind_nm, 0.0), wing_alpha, beta)
+        audit.update(cl=cl, cd=cd, lift_n=lift_n, drag_n=drag_n,
+                     wing_pylon_lookup_status=lookup_status, aero_status=aero_status,
+                     aero_source=source, aero_reason=reason, wing_assumptions=tuple(assumptions),
+                     aero_coefficient_source=' | '.join(audit[f'{name}_lookup_source'] for name in ('cl', 'cd')))
+    wing_force = tuple(lift_component + drag_component for lift_component, drag_component in zip(lift, drag))
+    record_vector(audit, 'wing_freestream_lift_body_force', lift, 'n')
+    record_vector(audit, 'wing_freestream_drag_body_force', drag, 'n')
+    record_vector(audit, 'wing_freestream_base_force_body', wing_force, 'n')
+    record_vector(audit, 'wing_pitch_only_body_moment', pitch_moment, 'nm')
+    audit.update(wing_freestream_base_lift_n=audit['lift_n'], wing_freestream_drag_n=audit['drag_n'],
+                 wing_freestream_status=audit['aero_status'])
+    audit.update(wing_force_body_n=wing_force, wing_lift_body_n=lift, wing_drag_body_n=drag,
+                 wing_pitch_moment_body_nm=pitch_moment)
+    return audit
+
+
 def wing_wake_audit(mast_deg, area_m2):
     source = 'NASA CR-166536 pp. A-60 §4 and A-70 §B.1'
     outside_wake = mast_deg is not None and 30 < mast_deg <= 90
@@ -101,7 +226,7 @@ def calculate_airframe_loads(body_velocity, density, mast_deg, flap_pair, rotor_
     audit.update(wing_cm=None, wing_pitch_wind_nm=None, wing_sideforce_wind_n=None,
                  wing_roll_sideslip_wind_nm=None, wing_yaw_sideslip_wind_nm=None,
                  wing_pitch_status='UNAVAILABLE', wing_pitch_reason='Requires dynamic pressure, common mast angle and documented flap/flaperon setting',
-                 wing_pitch_source='NASA CR-166536 pp. A-53, A-70–A-71 and B-51 Table 4-VIII; CR-166535 pp. I-7, I-9',
+                 wing_pitch_source=WING_PITCH_SOURCE,
                  wing_lateral_source='NASA CR-166536 pp. A-71–A-74, B-32 and B-50 Tables 4-VI/VII; CR-166535 pp. I-7–I-8',
                  wing_lateral_status='UNAVAILABLE', wing_lateral_reason='Requires body airflow with U >15 ft/s, valid Mach, corrected wing AoA and lookup lift coefficient',
                  wing_aileron_deg=aileron_deg, wing_aileron_lift_n=None,

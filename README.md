@@ -1,70 +1,41 @@
 # TMPE — XV-15 Vertical Flight Physics Prototype
 
-Educational Python project exploring XV-15 vertical takeoff and nacelle transition.
+Educational Python prototype that integrates an XV-15 takeoff, nacelle transition, and forward flight. It uses the repository’s geometry, wing-pylon tables, and rotor in-plane equations with labeled software-test assumptions.
 
-- **Built:** Cited XML aircraft data, vertical force balance, ground support and time integration with supplied forces.
-- **In progress:** Aircraft-specific rotor thrust modeling; takeoff simulation remains blocked by missing data and operating inputs.
-- **Scope:** Vertical takeoff mechanics, a prescribed nacelle conversion, Phase 2 diagnostics for three body forces and three CG moments, and optional prescribed or illustrative motion.
-- **Validation:** Tests check software and equations; no validated XV-15 trajectory is claimed.
-- **Long-term goal:** Explore flight dynamics and control.
 ## Usage
 
 ```bash
 python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py'
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --diagnostics
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --verbose
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --duration 5 --conversion-duration 12 --transition-duration 10 --dt 0.1
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --animate
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --animation-export output/tmpe-flight.gif
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --wind-speed 4 --wind-from 270
 python3 -m unittest discover -s tests -v
 ```
 
-- The terminal run and CSV reports use the Python 3 standard library.
-- Optional plots require Matplotlib (`python3 -m pip install matplotlib`). Add `--plot coefficients` for the NASA wing-pylon curves and runtime lookup markers, `--plot history` for height, ground speeds, nacelle angles, wing lift and drag, and net vertical force, or `--plot` for both. TMPE saves the PNGs in `output/` by default. Use `--plot-dir PATH` to choose another directory. Unavailable run values appear as gaps.
-- The optional animation opens after the reports with `--animate` and an interactive Matplotlib backend. Use Play, Reset, the phase timeline, and Playback speed to review recorded states. `--animation-export PATH.gif` writes a GIF with Matplotlib and Pillow and works without a display.
-- The educational duration defaults are 10 seconds for Phase 1, 12 seconds for conversion, and 10 seconds for Phase 2. Override them with `--duration`, `--conversion-duration`, or `--transition-duration`. A zero duration shows a single state for that phase, with the target nacelle angles applied immediately for zero-duration conversion.
-- During the prescribed conversion, TMPE holds the Phase 1 ending position and velocity and calculates only the nacelle angles. Normal output shows conversion completion and angle checkpoints even if Phase 2 is blocked. The Phase 2 audit CSV retains every evaluated flight timestep and records the conversion summary.
-- Diagnostics shows XML loading records and force-model blockers. Verbose adds equations and the secondary freestream AoA trace. Flags can be combined.
-- Without a Phase 2 mode flag, answer Yes for strict physics or No for the illustrative force demonstration. The demonstration can inherit an airborne Phase 1 software fixture, with its assumptions labeled in the terminal and audit CSV.
-- NASA wing-pylon lookup is the default in every Phase 2 motion mode. Use `--transition-aero nasa` to select it explicitly, `--transition-polar FILE` for a user CSV, or `--transition-aero constants` for the illustrative CL/CD pair. The terminal and audit list the outcome and sources for each evaluated query. [NASA lookup demonstration](docs/TMPE_TRANSITION.md#nasa-cr-166536-wing-pylon-coefficients)
-- Use `--phase2-hy-mode a31-reference` to display the fixed NASA benchmark. Use `--phase2-hy-mode illustrative` to exercise the H/Y calculation with labeled software-test defaults. Equation mode accepts `--phase2-hy-inputs FILE` for missing inputs at a matched condition. [H/Y commands and input fields](docs/TMPE_TRANSITION.md#nasa-rotor-in-plane-forces)
-- `--transition-strict` evaluates available rotor and airframe loads and stops when the required loads are incomplete. Supply an independent starting height and velocity with `--transition-start-height-m` and `--transition-start-velocity FORWARD:RIGHT:UP`. The Phase 1 thrust fixtures cannot supply a strict airborne state. [Phase 2 commands](docs/TMPE_TRANSITION.md)
-- `--transition-kinematic FORWARD:[RIGHT:]UP` prescribes constant ground-relative velocities in m/s for post-conversion flight, with nacelles held at the targets. A supplied pitch enables the per-rotor external-flow calculation, and forces remain diagnostic. `--transition-force-demo` selects the illustrative forward/up integrator. `--trim-benchmark` runs the isolated GTRS trim comparison. [Phase 2 evidence and assumptions](docs/PHASE2_DATA_AND_ASSUMPTIONS.md)
+- The default run takes no inputs. Phase 1 lasts 10 seconds, transition lasts 12 seconds, and Phase 2 lasts 20 seconds for 42 seconds total. Defaults are calm air at 1.225 kg/m³ and 15 °C, with 40° flap and 25° flaperon.
+- To vary conditions, use `--air-density` (kg/m³), `--temperature` (°C), `--wind-speed` (m/s), `--wind-from` (degrees), `--dt` (seconds), or `--transition-flaps FLAP:FLAPERON` (degrees).
+- The simulation and CSV audit use the Python 3 standard library. Use `--transition-audit PATH.csv` to choose where the per-step audit is written.
+- The animation opens automatically after a completed run with an interactive Matplotlib backend. Without a graphical display, TMPE saves `output/tmpe-flight.gif` with Matplotlib and Pillow or `output/tmpe-flight.html` if those libraries are unavailable. Use `--animation-export PATH.gif` to choose a GIF destination.
+- Use `--check-nasa-wing-lookup` to check an exact CL/CD point or `--trim-benchmark` to run the isolated GTRS trim comparison.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    A[Aircraft: XML values and citations] --> B[Helicopter configuration and selected mass]
-    B --> C[Separate left and right rotor model readiness]
-    C --> D{Both thrusts and other loads known?}
-    D -->|No| E[Unavailable: report missing inputs; preserve state]
-    D -->|Yes| F[Project thrust; subtract weight]
-    F --> G[Ground support and vertical integration]
-    G --> H[Update height and upward velocity]
-    H --> C
+    A[Initial aircraft state] --> B[10 s helicopter takeoff]
+    B --> C[12 s nacelle transition]
+    C --> D[20 s forward flight]
+    D --> E[Recorded states, audit, and animation]
 ```
 
-- `calculate_proprotor()` evaluates each rotor's input readiness; no supported actual rotor law exists yet.
-- `rotor_force_body_n()` projects axis thrust: `(T cos(beta), 0, -T sin(beta))`; body axes are forward/right/down.
-- `vertical_force_balance()` uses upward-positive forces: `F = TL sin(betaL) + TR sin(betaR) + Fother - mg`.
-- `integrate_vertical()` holds force constant over each step: `h += v*dt + 0.5*a*dt²`, `v += a*dt`. Ground support prevents downward acceleration at rest on the runway; ground crossings stop at zero height.
-- `simulate_takeoff()` reevaluates forces each step. Its optional Python `force_provider(time, height, upward_velocity)` supplies left/right thrust and other upward force in SI. This extension supports mechanics tests and future source-backed models; test forces are not XV-15 performance data.
-- Wing AoA helpers and word banks remain available. Wing freestream lift does not determine takeoff.
+- Position, velocity, attitude, and body rates carry through both phase boundaries. The nacelles rotate during transition while the aircraft state advances.
+- Rotor thrust follows the current rotor axes. During transition the model evaluates mast-axis H/Y from current rotor conditions and records the force directions.
+- Wing lift and drag use current air-relative velocity and AoA. The lookup matches the reported Mach and flap settings and interpolates within covered AoA and mast angles. Fallback values are labeled in the audit.
 
 ## Data and model limits
 
-- `mass.xml`: selected design gross weight, interpreted as aviation gross weight in lb; standard-gravity conversion to mass and weight is explicit.
-- `rotor.xml`: diameter, per-rotor disk area and design hover RPM. Design RPM is not a commanded rotor setting.
-- `engine.xml`: per-engine takeoff rating, tied to its stated standard-day condition and duration; not actual mast power.
-- `aircraft.xml`: engine count and cited helicopter nacelle orientation.
-- `geometry.xml`: existing geometry and NotebookLM recovery with per-item citations, units and verification flags.
-- `relationships.xml`: reported 93% transmission relationship retained for inspection; no unverified operating power or equal power split is inferred.
-- The reported 7% OGE hover download is not applied to ground liftoff. Ground effect, wake download and climb/drag loads need applicable models.
-- Ideal hover momentum theory alone cannot establish actual mast power, losses, collective or a thrust law valid through ground liftoff and climb. No ideal estimate is substituted for actual thrust.
-- `LOADED` means parsing succeeded; it does not certify aircraft data. Unknown values remain `None`.
-- Phase 2 reports body forward/right/down force and CG roll/pitch/yaw moment availability, with per-rotor external flow where attitude and operating inputs are known. The prescribed flight and optional planar force demonstration use fixed heading. [Transition equations and CSVs](docs/TMPE_TRANSITION.md)
-- Tests verify equations and software behavior, not agreement with XV-15 flight-test thrust or trajectories.
+- `mass.xml`, `rotor.xml`, and `geometry.xml` supply the design mass, rotor geometry, and cited configuration values.
+- Assumed test controls blend axial thrust based on the prototype CT of 0.0102 at fixed 565 RPM, with 5 m/s climb and 55 m/s forward-speed targets. The attitude controller uses interpolated diagonal inertia. Complete tail and fuselage loads, rotor hub couples, and vibration are outside the load model.
+- Uncovered wing coefficients use the nearest supported Mach boundary at the same AoA or a flat-plate estimate. The audit records assumed rotor and wing-wake inputs.
+- This prototype is for software and equation testing. XV-15 flight-test validation is pending.
 
 ## References and maintenance
 

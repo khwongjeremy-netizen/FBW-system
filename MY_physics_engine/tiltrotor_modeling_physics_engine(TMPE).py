@@ -1,10 +1,7 @@
 # ============================================================
 # TMPE — Tiltrotor Modeling Physics Engine
-# Ground-start helicopter takeoff prototype for the XV-15.
-#
-# This is an educational prototype, NOT a validated flight simulator.
-# Scope: vertical takeoff and a supplied-coefficient planar transition model.
-# Rotor performance data is incomplete; vertical dynamics require known forces.
+# Educational XV-15 prototype for integrated takeoff, conversion and forward flight.
+# Loads combine cited equations and tables with labeled software-test assumptions.
 # ============================================================
 
 # ============================================================
@@ -38,7 +35,9 @@ from dataclasses import dataclass, replace
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_DIR / "data(v.2)"
-calculate_airframe_loads = runpy.run_path(str(PROJECT_DIR / 'xv15_airframe.py'))['calculate_airframe_loads']
+XV15_AIRFRAME = runpy.run_path(str(PROJECT_DIR / 'xv15_airframe.py'))
+calculate_airframe_loads = XV15_AIRFRAME['calculate_airframe_loads']
+integrated_wing_loads = XV15_AIRFRAME['integrated_wing_loads']
 XV15_TRIM_PITCH = runpy.run_path(str(PROJECT_DIR / 'xv15_transition_trim_pitch.py'))
 XV15_TRIM_BENCHMARK = runpy.run_path(str(PROJECT_DIR / 'xv15_trim_benchmark.py'))
 XV15_HY_INPUTS = runpy.run_path(str(PROJECT_DIR / 'xv15_hy_inputs.py'))
@@ -3173,7 +3172,10 @@ class XV15WingPylonPolar:
 
     @classmethod
     def load(cls, flap_pair):
-        data = runpy.run_path(str(DATA_DIR / 'xv15_wing_pylon_data.py'))
+        try:
+            data = runpy.run_path(str(DATA_DIR / 'xv15_wing_pylon_data.py'))
+        except OSError:
+            data = {}  # The coefficient tables remain usable without the wake correction.
         tables = {}
         errors = {}
         for name in ('cl', 'cd'):
@@ -3705,7 +3707,7 @@ def transition_wing_forces(state, aircraft, environment, polar, *, rotor_flow=No
 PRESCRIBED_TRANSITION = 'PRESCRIBED KINEMATIC / ILLUSTRATIVE / UNVALIDATED'
 DEFAULT_TAKEOFF_DURATION_S = 10.0
 DEFAULT_CONVERSION_DURATION_S = 12.0
-DEFAULT_FORWARD_FLIGHT_DURATION_S = 10.0
+DEFAULT_FORWARD_FLIGHT_DURATION_S = 20.0
 CONVERSION_STATE_ASSUMPTION = (
     'The angle schedule holds the Phase 1 ending position and velocity fixed, with no force or motion calculation.'
 )
@@ -5312,7 +5314,7 @@ def report_inputs_and_assumptions(transition):
         print('  Phase 2 rotor flow | NOT EVALUATED | ' + transition['reason'])
 
 
-def write_transition_audit(rows, audit_path):
+def write_transition_audit(rows, audit_path, *, label='Stage 2 audit'):
     # Keep the complete values and time keys for analysis and joins.
     numeric_groups = (
         ('audit_record', 'phase2_time_s', 'simulation_time_s', 'height_agl_m', 'forward_distance_m',
@@ -5379,9 +5381,9 @@ def write_transition_audit(rows, audit_path):
             writer = csv.DictWriter(stream, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(rows)
-        print(f'Stage 2 audit CSV ({len(rows)} rows): {output_path}')
+        print(f'{label} CSV ({len(rows)} rows): {output_path}')
     except OSError as exc:
-        print(f'Stage 2 audit CSV UNAVAILABLE — {exc.filename or output_path or audit_path or Path("output")}'
+        print(f'{label} CSV UNAVAILABLE — {exc.filename or output_path or audit_path or Path("output")}'
               f' — {exc.strerror or type(exc).__name__}')
     return output_path
 
@@ -6343,540 +6345,352 @@ def report_run_inputs(aircraft, environment, takeoff, phase1_s, phase2_s, dt, en
         print(f'Fixed CT: {ct if ct is not None else "UNAVAILABLE"}; blade collective-pitch input is not used by this model.')
 
 
-def ask_phase2_start(handoff, height, velocity, *, required=False):
-    inherited = (handoff.forward_velocity_mps, handoff.lateral_velocity_mps, handoff.vertical_velocity_mps)
-    velocity_label = ':'.join(f'{value:.4g}' for value in inherited)
-    print(f'\nPhase 1 handoff — {handoff.height_agl_m:.4g} m AGL, {velocity_label} m/s forward:right:up.')
-    print('To prescribe missing start values, enter height AGL and heading-level ground velocity. '
-          'Smoke example: 20 m AGL, 25:0:0 m/s (prescribed software test).')
-    print('CLI overrides: --transition-start-height-m and --transition-start-velocity. '
-          '--transition-kinematic supplies its own constant velocity. Entered CLI values are used as supplied.')
-    if not required:
+@dataclass(frozen=True)
+class FlightState(AircraftState):
+    """Runway-relative NED position, body attitude, and body rates in SI."""
+
+    north_m: float = 0.0
+    east_m: float = 0.0
+    body_rates_rad_s: tuple = (0.0, 0.0, 0.0)
+
+
+FLIGHT_PHASES = (('Phase 1', DEFAULT_TAKEOFF_DURATION_S),
+                 ('Conversion', DEFAULT_CONVERSION_DURATION_S),
+                 ('Phase 2', DEFAULT_FORWARD_FLIGHT_DURATION_S))
+FLIGHT_THRUST_SOURCE = 'ASSUMED speed feedback about the rotor.xml prototype CT at fixed design hover RPM'
+FLIGHT_ATTITUDE_SOURCE = ('ASSUMED attitude controller with axial-moment compensation and diagonal inertia '
+                          'interpolated between the historical inertia.xml endpoints')
+FLIGHT_HUB_SOURCE = ('NASA CR-166535 pp. 21 and 28, GTRSIM shaft pivot and 13,000 lb hover CG. '
+                     'CR-166536 p. B-16 mast length. ASSUMED fixed centerline CG and runway waterline zero.')
+FLIGHT_LOAD_LIMITS = ('ASSUMED reduced load model. Omits complete fuselage, tail, rotor hub couples, '
+                      'gear aerodynamics and vibration. Ground contact uses a flat runway and a point clearance.')
+FLIGHT_ANIMATION_NOTE = 'ASSUMED thrust and attitude control · H/Y from equations with assumed operating inputs'
+
+
+def flight_inertia_endpoints():
+    """Load historical aircraft CG inertias in kg m² for the test controller."""
+    table = ET.parse(DATA_DIR / 'inertia.xml').getroot()
+    slug_ft2_to_kg_m2 = 14.59390294 * .3048**2
+    return tuple(
+        tuple(float(table.findtext(f".//endpoint[@nacelle_angle_deg='{angle}']/I_{axis}")) * slug_ft2_to_kg_m2
+              for axis in ('xx', 'yy', 'zz'))
+        for angle in (90, 0)
+    )
+
+
+def bounded(value, lower, upper):
+    return max(lower, min(upper, value))
+
+
+def cross_product(first, second):
+    x, y, z = first
+    u, v, w = second
+    return y * w - z * v, z * u - x * w, x * v - y * u
+
+
+def flight_loads(state, aircraft, environment, polar, nacelle, mass, nominal_thrust, blade, geometry, inertias):
+    """Evaluate forces and moments from the same state used to draw the frame."""
+    mast_deg = 90 - nacelle
+    beta, cant = map(math.radians, (mast_deg, XV15_LATERAL_MAST_TILT_DEG))
+    sin_beta, cos_beta = math.sin(beta), 0.0 if mast_deg == 90 else math.cos(beta)
+    mast_axes = {side: xv15_mast_axes_body(sign, sin_beta, cos_beta, math.sin(cant), math.cos(cant))
+                 for side, sign in (('left', -1), ('right', 1))}
+    rotation = world_to_body_matrix(state)
+    body_to_world = tuple(zip(*rotation))
+    wind = wind_velocity_ned(environment.windspeed, environment.winddirection)
+    air = tuple(ground - local_wind for ground, local_wind in zip(state.ground_velocity_ned, wind))
+    body = transform(rotation, air)
+    airspeed = math.hypot(*air)
+    mach = airspeed / speed_of_sound_mps(environment.temperature)
+    north, east, down = state.ground_velocity_ned
+    up = -down
+
+    # Test controls blend rotor-borne climb (5 m/s target) into forward flight
+    # (55 m/s target), with a bounded pitch response to vertical speed.
+    forward_target = 55.0
+    conversion_share = sin_beta**2 * bounded(air[0] / forward_target, 0, 1)**3
+    hover = bounded(nominal_thrust + .5 * mass * .45 * (5 - up), .7 * nominal_thrust, 1.3 * nominal_thrust)
+    forward = .5 * mass * bounded(.35 * (forward_target - air[0]), 0, 4.5)
+    thrust = (1 - conversion_share) * hover + conversion_share * forward
+    target_pitch = sin_beta * math.radians(bounded(7 - 2.5 * up, -8, 20))
+
+    lx, ly, lz = geometry.lever_terms_m(beta, cant)
+    arms = {'left': (lx, -ly, -lz), 'right': (lx, ly, -lz)}
+    cg_height = state.height_agl_m + geometry.cg_datum_m[2]
+    hub_heights = {side: cg_height - transform(body_to_world, arm)[2] for side, arm in arms.items()}
+    operating_points = {
+        side: XV15RotorOperatingPoint(
+            rpm=aircraft.hover_rotor_rpm, t_n=thrust, rpm_status=HELD_HOVER_RPM_STATUS,
+            rpm_source=f'rotor.xml: {HOVER_RPM_XML_PATH}',
+            t_source=FLIGHT_THRUST_SOURCE, t_status='ASSUMED / CALCULATED',
+            in_plane_state=replace(blade, hub_height_agl_m=hub_heights[side]))
+        for side in mast_axes}
+    inputs = XV15RotorInputs(
+        source='Integrated air-relative state and body rates',
+        body_velocity_mps=body, body_rates_rad_s=state.body_rates_rad_s,
+        lateral_mast_tilt_deg=XV15_LATERAL_MAST_TILT_DEG, lateral_mast_tilt_source=XV15_MAST_TILT_SOURCE,
+        left=operating_points['left'], right=operating_points['right'],
+        left_hub_offset_body_m=arms['left'], right_hub_offset_body_m=arms['right'],
+        left_hub_offset_source=FLIGHT_HUB_SOURCE, right_hub_offset_source=FLIGHT_HUB_SOURCE,
+        illustrative_hub_offsets=True)
+    rotor_flow, row, _ = calculate_xv15_rotor_flow(
+        inputs, aircraft, mast_deg, math.degrees(state.pitch), air[0], -air[2], environment.air_density,
+        temperature_c=environment.temperature, cg_airspeed_mps=airspeed, in_plane_mode='illustrative')
+    wing = integrated_wing_loads(polar, body, environment.air_density, mast_deg, mach, rotor_flow)
+    row.update(wing)
+
+    body_forces, rotor_moments, axial_moments = [], [], []
+    for side, (u_axis, v_axis, w_axis) in mast_axes.items():
+        h = row[f'{side}_rotor_h_n']
+        y = row[f'{side}_rotor_y_n']
+        if h is None or y is None:
+            row[f'{side}_hy_integration_status'] = 'PARTIAL / unavailable H/Y component omitted'
+        else:
+            row[f'{side}_hy_integration_status'] = 'CALCULATED / ASSUMED INPUTS'
+        thrust_axis = tuple(-value for value in w_axis)
+        h_axis = tuple(-value for value in u_axis)
+        axial = tuple(thrust * value for value in thrust_axis)
+        total = tuple(t + (h or 0.0) * u + (y or 0.0) * v for t, u, v in zip(axial, h_axis, v_axis))
+        body_forces.append(total)
+        axial_moments.append(cross_product(arms[side], axial))
+        rotor_moments.append(cross_product(arms[side], total))
+        row.update({
+            f'{side}_thrust_n': thrust,
+            f'{side}_thrust_body_n': axial,
+            f'{side}_mast_axis_body': thrust_axis,
+            f'{side}_mast_force_axes_body': (h_axis, v_axis, thrust_axis),
+            f'{side}_hub_height_agl_m': hub_heights[side],
+        })
+
+    force_body = tuple(map(sum, zip(*body_forces, wing['wing_force_body_n'])))
+    aero_moment = tuple(map(sum, zip(*rotor_moments, wing['wing_pitch_moment_body_nm'])))
+    axial_moment = tuple(map(sum, zip(*axial_moments)))
+    inertia = tuple(start + mast_deg / 90 * (end - start) for start, end in zip(*inertias))
+    rates = state.body_rates_rad_s
+    errors = (-state.roll, target_pitch - state.pitch, -math.remainder(state.yaw, 2 * math.pi))
+    # PD feedback applies a bounded torque. Wing and H/Y moments continue
+    # to act on the aircraft, alongside the torque of the test controller.
+    control_moment = tuple(
+        bounded(i * (9 * error - 5.4 * rate) - axial, -3 * i, 3 * i)
+        for i, error, rate, axial in zip(inertia, errors, rates, axial_moment))
+    total_moment = tuple(aero + control for aero, control in zip(aero_moment, control_moment))
+    rate_coupling = cross_product(rates, tuple(i * rate for i, rate in zip(inertia, rates)))
+    angular_accel = tuple((moment - coupling) / i
+                          for moment, coupling, i in zip(total_moment, rate_coupling, inertia))
+    fx, fy, fz = transform(body_to_world, force_body)
+    weight = mass * G
+    acceleration = fx / mass, fy / mass, fz / mass + G
+    ground_support = mass * max(0.0, acceleration[2]) if state.height_agl_m == 0 and down == 0 else 0.0
+    row.update(
+        integrated=True, trajectory_status='INTEGRATED / ASSUMED SOFTWARE-TEST CONTROLS',
+        level_to_body=rotation, wing_force_basis='body',
+        height_agl_m=state.height_agl_m, forward_distance_m=state.north_m, lateral_distance_m=state.east_m,
+        north_distance_m=state.north_m, east_distance_m=state.east_m,
+        forward_velocity_mps=north, lateral_velocity_mps=east, vertical_velocity_mps=up,
+        north_velocity_mps=north, east_velocity_mps=east, down_velocity_mps=down,
+        roll_attitude_deg=math.degrees(state.roll), pitch_attitude_deg=math.degrees(state.pitch),
+        heading_deg=math.degrees(state.yaw), body_p_rad_s=rates[0], body_q_rad_s=rates[1], body_r_rad_s=rates[2],
+        left_nacelle_deg=nacelle, right_nacelle_deg=nacelle,
+        mass_kg=mass, aircraft_weight_n=weight, ground_support_n=ground_support, airspeed_mps=airspeed, mach=mach,
+        air_density_kg_m3=environment.air_density, temperature_c=environment.temperature,
+        wind_speed_mps=environment.windspeed, wind_from_deg=environment.winddirection,
+        air_forward_mps=air[0], air_lateral_mps=air[1], air_down_mps=air[2],
+        body_u_mps=body[0], body_v_mps=body[1], body_w_mps=body[2],
+        total_body_fx_n=force_body[0], total_body_fy_n=force_body[1], total_body_fz_n=force_body[2],
+        attitude_response_status='INTEGRATED / ASSUMED CONTROLS AND INERTIA',
+        attitude_response_source=FLIGHT_ATTITUDE_SOURCE, control_moment_body_nm=control_moment,
+        pitch_target_deg=math.degrees(target_pitch), total_body_roll_moment_nm=total_moment[0],
+        total_body_pitch_moment_nm=total_moment[1], total_body_yaw_moment_nm=total_moment[2],
+        net_forward_n=fx, net_up_n=-fz - weight, forward_acceleration_mps2=acceleration[0],
+        vertical_acceleration_mps2=-acceleration[2], excluded_loads=FLIGHT_LOAD_LIMITS)
+    return row, acceleration, angular_accel
+
+
+def advance_flight(state, acceleration, angular_accel, step):
+    """Hold loads over a short step and locate the first descending runway contact."""
+    down = state.ground_velocity_ned[2]
+    height = state.height_agl_m
+    az = acceleration[2]
+    if height == 0 and down == 0 and az >= 0:
+        return state, step, False  # Static support before liftoff.
+    if height == 0 and down > 0:
+        return state, 0.0, True
+
+    impact = False
+    discriminant = down**2 + 2 * az * height
+    if height > 0 and discriminant >= 0:
+        descending_speed = math.sqrt(discriminant)
+        if down + descending_speed > 0:
+            contact = 2 * height / (down + descending_speed)
+            if contact <= step:
+                step, impact = contact, True
+    elif height == 0 and down < 0 and az > 0:
+        contact = -2 * down / az
+        if contact <= step:
+            step, impact = contact, True
+    rates = tuple(rate + step * accel for rate, accel in zip(state.body_rates_rad_s, angular_accel))
+    p, q, r = tuple((old + new) / 2 for old, new in zip(state.body_rates_rad_s, rates))
+    sr, cr = math.sin(state.roll), math.cos(state.roll)
+    cp = math.cos(state.pitch)
+    if cp < .15 or math.hypot(p, q, r) * step > .25:
+        raise ValueError('Attitude is outside the stable Euler integration range')
+
+    yaw_rate = (q * sr + r * cr) / cp
+    roll_rate = p + math.sin(state.pitch) * yaw_rate
+    pitch_rate = q * cr - r * sr
+    velocities = tuple(v + a * step for v, a in zip(state.ground_velocity_ned, acceleration))
+    deltas = tuple(.5 * (v + end) * step for v, end in zip(state.ground_velocity_ned, velocities))
+    next_state = FlightState(
+        ground_velocity_ned=velocities, roll=state.roll + roll_rate * step, pitch=state.pitch + pitch_rate * step,
+        yaw=state.yaw + yaw_rate * step, height_agl_m=0.0 if impact else height - deltas[2],
+        north_m=state.north_m + deltas[0], east_m=state.east_m + deltas[1], body_rates_rad_s=rates)
+    if next_state.height_agl_m < 0 or not all(map(math.isfinite, (
+            next_state.height_agl_m, next_state.north_m, next_state.east_m,
+            next_state.roll, next_state.pitch, next_state.yaw, *velocities, *rates))):
+        raise ValueError('Non-finite or invalid state from flight integration')
+    return next_state, step, impact
+
+
+def simulate_flight(aircraft, environment, polar, timestep_s=.1, *, initial=FlightState()):
+    """Carry one retained six-axis state through takeoff, conversion and forward flight."""
+    if not .01 <= timestep_s <= .1:
+        raise ValueError('Timestep must be within 0.01–0.1 s')
+    if initial.height_agl_m < 0 or not all(map(math.isfinite, (
+            initial.height_agl_m, initial.north_m, initial.east_m,
+            initial.roll, initial.pitch, initial.yaw, *initial.ground_velocity_ned, *initial.body_rates_rad_s))):
+        raise ValueError('Initial state must be finite with nonnegative runway clearance')
+    mass = takeoff_mass_kg(aircraft.design_gross)
+    rotor = calculate_fixed_ct_proprotor('left', aircraft, environment)
+    blade = xv15_gtrs_blade_inputs(aircraft)
+    if mass is None or rotor['value'] is None:
+        raise ValueError('Flight mass and nominal rotor thrust require the aircraft and rotor XML inputs')
+    if blade is None:
+        blade = XV15InPlaneState(assumptions='ASSUMED H/Y inputs for unmatched rotor geometry')
+    geometry = XV15RotorHubGeometry(*XV15_HY_BLADE['xv15_hub_geometry_inputs']())
+    inertias = flight_inertia_endpoints()
+    start_angle = aircraft.nacelle_angle_deg
+    validate_transition_angle(start_angle)
+
+    rows = []
+    state = initial
+    elapsed = 0.0
+    phase_elapsed = dict.fromkeys((phase for phase, _ in FLIGHT_PHASES), 0.0)
+    stop_reason = ''
+    for phase, duration in FLIGHT_PHASES:
+        time, step_index = 0.0, 0
         while True:
-            answer = input('Phase 2 start [inherit/enter, default inherit]: ').strip().lower()
-            if answer in ('', 'inherit', 'enter'):
+            if phase == 'Conversion':
+                nacelle, _ = nacelle_angles_at_time((start_angle, start_angle), (0.0, 0.0), time, duration)
+            else:
+                nacelle = start_angle if phase == 'Phase 1' else 0.0
+            row, acceleration, angular_accel = flight_loads(
+                state, aircraft, environment, polar, nacelle, mass, rotor['value'], blade, geometry, inertias)
+            row.update(phase=phase, phase_time_s=time, simulation_time_s=elapsed + time,
+                       conversion_time_s=time if phase == 'Conversion' else None,
+                       phase2_time_s=time if phase == 'Phase 2' else None)
+            rows.append(row)
+            phase_elapsed[phase] = time
+            if stop_reason or time == duration:
                 break
-            print('Please enter inherit or enter.')
-        if answer != 'enter':
-            return height, velocity
-    while height is None:
-        height = ask_float('Phase 2 start height AGL (m)', minimum=0)
-    while velocity is None:
-        answer = input('Phase 2 start ground velocity (FORWARD:RIGHT:UP m/s): ').strip()
-        try:
-            velocity = transition_vector(map(float, answer.split(':')), 'Phase 2 start velocity')
-        except ValueError:
-            print('Enter three finite values in FORWARD:RIGHT:UP format, such as 25:0:0.')
-    return height, velocity
-
-
-def ask_phase2_pitch():
-    print('\nPhase 2 pitch — User supplies pitch, NASA trim reads the initial steady-trim point, '
-          'Fixed test uses a software assumption, and Off leaves pitch unavailable.')
-    while True:
-        answer = input('Phase 2 pitch mode [user/nasa-trim/fixed-test/off, default off]: ').strip().lower()
-        if not answer or answer in PITCH_MODES:
+            step_index += 1
+            next_time = min(step_index * timestep_s, duration)
+            try:
+                state, step, impact = advance_flight(state, acceleration, angular_accel, next_time - time)
+            except ValueError as exc:
+                stop_reason = str(exc)
+                break
+            row['state_update_dt_s'] = step
+            time = time + step if impact else next_time
+            if impact:
+                stop_reason = f'Runway contact at {elapsed + time:.3f} s with downward speed {state.ground_velocity_ned[2]:.2f} m/s'
+        if not stop_reason and phase == 'Phase 1' and state.height_agl_m == 0:
+            stop_reason = 'Aircraft did not lift off during Phase 1'
+        if stop_reason:
             break
-        print('Please enter user, nasa-trim, fixed-test or off.')
-    source = 'Interactive Phase 2 pitch prompt' if answer else 'Interactive Phase 2 pitch prompt (default)'
-    pitch = None
-    if answer in ('user', 'fixed-test'):
-        while pitch is None:
-            pitch = ask_float(f'Phase 2 {answer} pitch (deg, nose-up positive)')
-    return answer or None, pitch if answer == 'user' else None, pitch if answer == 'fixed-test' else None, source
+        elapsed += duration
+
+    return dict(frames=tuple(rows), integrated=True, phase_durations=dict(FLIGHT_PHASES), phase_elapsed=phase_elapsed,
+                transition_status='STOPPED' if stop_reason else 'COMPLETED', transition_reason=stop_reason,
+                animation_note=FLIGHT_ANIMATION_NOTE,
+                wind_speed_mps=environment.windspeed, wind_from_deg=environment.winddirection,
+                wind_velocity_ned_mps=wind_velocity_ned(environment.windspeed, environment.winddirection),
+                assumptions=(FLIGHT_THRUST_SOURCE, FLIGHT_ATTITUDE_SOURCE, FLIGHT_LOAD_LIMITS))
+
+
+def report_integrated_flight(trace):
+    phase_times = ' + '.join(f'{trace["phase_elapsed"][phase]:g}' for phase, _ in FLIGHT_PHASES)
+    final = trace['frames'][-1]
+    print(f'Phase 1 + transition + Phase 2 — {phase_times} = {final["simulation_time_s"]:g} s')
+    print(f'Final state — {final["height_agl_m"]:.1f} m AGL, {final["airspeed_mps"]:.1f} m/s airspeed')
+    if trace['transition_reason']:
+        print(f'Run stopped — {trace["transition_reason"]}')
+    wing_counts = []
+    for coefficient in ('CL', 'CD'):
+        kinds = [row.get(f'{coefficient.lower()}_lookup_kind', '') for row in trace['frames']]
+        sourced = sum(kind in ('exact', 'interpolated') for kind in kinds)
+        fallback = sum('assum' in kind.lower() or 'fallback' in kind.lower() for kind in kinds)
+        wing_counts.append(f'{coefficient} {sourced} table, {fallback} assumed fallback')
+    print('Wing coefficient evaluations — ' + ' | '.join(wing_counts))
+    conversion = [row for row in trace['frames'] if row['phase'] == 'Conversion']
+    hy = sum(all(row.get(f'{side}_rotor_{axis}_n') is not None for axis in 'hy' for side in ('left', 'right'))
+             for row in conversion)
+    print(f'Transition mast H/Y — {hy}/{len(conversion)} states with both rotors calculated using ASSUMED inputs')
+    if hy:
+        print('ASSUMED H/Y inputs — blade-pitch harmonics, cyclic, flapping and inflow coefficient C₁R/L')
+    print('ASSUMED flight model — prototype CT-based thrust, held hover RPM, control torques, fixed CG and interpolated inertia')
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='TMPE :: XV-15 HELICOPTER TAKEOFF')
-    parser.add_argument('-v', '--verbose', action='store_true',
-                        help='show detailed checkpoints, model inputs, assumptions, equations and secondary AoA trace')
-    parser.add_argument('--diagnostics', action='store_true', help='show XML sources and takeoff blockers')
-    parser.add_argument('--duration', '--phase1-duration', type=float,
-                        help=f'Phase 1 takeoff duration in seconds (default {DEFAULT_TAKEOFF_DURATION_S:g})')
-    parser.add_argument('--conversion-duration', type=float, default=DEFAULT_CONVERSION_DURATION_S,
-                        help=f'prescribed nacelle conversion duration in seconds (default {DEFAULT_CONVERSION_DURATION_S:g})')
-    parser.add_argument('--transition-duration', type=float,
-                        help=f'Phase 2 forward-flight duration after conversion in seconds (default {DEFAULT_FORWARD_FLIGHT_DURATION_S:g})')
-    parser.add_argument('--transition-pitch-deg', type=float, metavar='DEG',
-                        help='nose-up-positive user pitch in degrees; selects user mode if no mode is given')
-    parser.add_argument('--transition-pitch-mode', type=str.lower, choices=tuple(PITCH_MODES),
-                        help='Phase 2 pitch source (default off when no pitch input is supplied)')
-    parser.add_argument('--transition-fixed-test-pitch-deg', type=float, metavar='DEG',
-                        help='nose-up-positive constant software test pitch; selects fixed-test if no mode is given')
-    parser.add_argument('--transition-roll-deg', type=float, help='prescribed right-wing-down Phase 2 roll')
-    parser.add_argument('--transition-heading-deg', type=float, help='prescribed Phase 2 heading clockwise from north')
-    parser.add_argument('--transition-body-velocity-mode', type=str.lower, choices=BODY_VELOCITY_MODES,
-                        help='calculate Phase 2 body-axis air-relative U/V/W (default) or skip their calculation')
-    parser.add_argument('--transition-body-rate-mode', choices=('fixed', 'prescribed'),
-                        help='Phase 2 rotor airflow with zero rates (default) or constant user-prescribed rates')
-    parser.add_argument('--transition-body-rates-deg-s', metavar='P:Q:R',
-                        help='constant roll, pitch and yaw rates in deg/s for airflow only; '
-                             'use --transition-body-rates-deg-s=-1:2:3 for negative p')
-    parser.add_argument('--transition-demo-hub-offsets-m', metavar='LX:LY:LZ:RX:RY:RZ',
-                        help='illustrative signed CG-to-hub offsets in forward/right/down meters for prescribed-rate '
-                             'demonstrations; use = before a negative LX')
-    parser.add_argument('--transition-start-rates-deg-s', metavar='P:Q:R',
-                        help='legacy initial body rates in deg/s for the first load evaluation')
-    parser.add_argument('--transition-end', metavar='LEFT:RIGHT',
-                        help='nacelle conversion targets in degrees, held during Phase 2 (default 0:0)')
-    parser.add_argument('--transition-start', metavar='LEFT:RIGHT',
-                        help='starting conversion angles in degrees (default Phase 1 ending angles)')
-    transition_mode = parser.add_mutually_exclusive_group()
-    transition_mode.add_argument('--transition-strict', action='store_true',
-                                 help='require supported net loads for Phase 2 motion (otherwise prompted if no mode is selected)')
-    transition_mode.add_argument('--transition-kinematic', metavar='FORWARD:[RIGHT:]UP',
-                                 help='prescribe constant ground-relative velocities in m/s during Phase 2 forward flight')
-    transition_mode.add_argument('--transition-force-demo', action='store_true',
-                                 help='opt into the illustrative forward/up integrator with assumed loads')
-    parser.add_argument('--transition-start-velocity', metavar='FORWARD:RIGHT:UP',
-                        help='override the inherited Phase 1 velocity with heading-level ground velocity in m/s '
-                             'for strict mode or a force demonstration')
-    parser.add_argument('--transition-start-height-m', type=float, metavar='METERS',
-                        help='override the inherited Phase 1 height with an initial height above ground')
+    parser = argparse.ArgumentParser(description='TMPE XV-15 prototype · 10 s takeoff + 12 s nacelle transition + 20 s forward flight')
+    parser.add_argument('--air-density', type=float, default=1.225, help='air density in kg/m³ (default 1.225)')
+    parser.add_argument('--temperature', type=float, default=15, help='air temperature in °C (default 15)')
+    parser.add_argument('--wind-speed', type=float, default=0, help='wind speed in m/s (default 0)')
+    parser.add_argument('--wind-from', type=float, default=0, help='wind bearing in degrees from north (default 0)')
+    parser.add_argument('--dt', type=float, default=.1, help='integration step in seconds, 0.01–0.1 (default 0.1)')
+    parser.add_argument('--transition-flaps', choices=('0:0', '20:12.5', '40:25', '75:47'), default='40:25',
+                        help='flap:flaperon angles in degrees (default 40:25)')
+    parser.add_argument('--transition-audit', type=Path, help='new CSV path for the full step audit')
+    parser.add_argument('--animation-export', type=Path, help='optional custom path for the animation export')
     standalone = parser.add_mutually_exclusive_group()
-    standalone.add_argument('--trim-benchmark', action='store_true',
-                            help='compare the standalone TR-1195-1 p. A-31 trim point')
-    standalone.add_argument('--check-nasa-wing-lookup', action='store_true',
-                            help='check the exact NASA CL/CD table point at 0° AoA and 90° mast')
-    parser.add_argument('--phase2-hy-mode', '--transition-hy-mode', choices=PHASE2_HY_MODES,
-                        help='select CR-166536 equations (default), the fixed A-31 display, or software-test H/Y')
-    parser.add_argument('--phase2-illustrative-hy', action='store_true',
-                        help='shorthand for --phase2-hy-mode illustrative')
-    parser.add_argument('--phase2-hy-inputs', type=Path, metavar='FILE',
-                        help='apply condition-matched per-rotor operating inputs from JSON '
-                             '(schema in docs/TMPE_TRANSITION.md, Hand-calculated H/Y inputs)')
-    wing_model = parser.add_mutually_exclusive_group()
-    wing_model.add_argument('--transition-polar', type=Path,
-                            help='select user wing coefficients from a CSV with header alpha_deg,cl,cd')
-    wing_model.add_argument('--illustrative-transition', action='store_true',
-                            help='legacy shorthand for illustrative wing constants and a force demonstration')
-    parser.add_argument('--transition-aero', choices=('nasa', 'user', 'constants'),
-                        help='wing coefficient source independent of Phase 2 motion (default nasa)')
-    parser.add_argument('--illustrative-rotor-flow', action='store_true',
-                        help='opt into the legacy illustrative NASA wing correction with H = Y = 0 assumed')
-    parser.add_argument('--transition-flaps', choices=('0:0', '20:12.5', '40:25', '75:47'),
-                        metavar='FLAP:FLAPERON', help='fixed NASA flap/flaperon pair in degrees (default 40:25)')
-    parser.add_argument('--polar-source', help='source metadata for the supplied wing coefficient table')
-    parser.add_argument('--transition-audit', type=Path, help='new CSV path; default output/stage2_audit_*.csv')
-    parser.add_argument('--plot', nargs='?', const='all', choices=('coefficients', 'history', 'all'),
-                        help='save NASA coefficient curves and/or run history as PNGs (requires Matplotlib)')
-    parser.add_argument('--plot-dir', type=Path, default=Path('output'),
-                        help='directory for optional PNG plots (default output)')
-    parser.add_argument('--animate', action='store_true',
-                        help='open the run animation after reporting (requires an interactive Matplotlib backend)')
-    parser.add_argument('--animation-export', type=Path, metavar='PATH',
-                        help='save the run animation as a GIF (requires Matplotlib and Pillow)')
-    parser.add_argument('--dt', type=float, help='integration timestep in seconds (default 0.1)')
-    parser.add_argument('--ideal-rated-hover', action='store_true', help='separate conditional lossless rated-power hover estimate; not XV-15 predictions')
-    parser.add_argument('--rotor-model', choices=('unsupported', 'prototype-fixed-ct', 'prototype-collective'),
-                        help='default: prototype-collective with pilot pitch; prototype-fixed-ct is available for regression testing')
-    parser.add_argument('--prototype-ct', type=float, help='assumed CT override for both prototype rotors')
-    parser.add_argument('--collective-config', type=Path, help='collective model JSON; default: data(v.2)/collective_model.json')
-    parser.add_argument('--allow-illustrative-collective', action='store_true', help='opt in to illustrative collective math tests; NOT aircraft predictions')
-    parser.add_argument('--nacelle-schedule', nargs='+', default=[],
-                        metavar='LEFT:RIGHT', help='untimed illustrative angle pairs in degrees; provisional range 0–90')
-    raw_args = sys.argv[1:] if argv is None else list(argv)
-    args = parser.parse_args(raw_args)
+    standalone.add_argument('--check-nasa-wing-lookup', action='store_true', help='check an exact NASA CL/CD table point')
+    standalone.add_argument('--trim-benchmark', action='store_true', help='run the isolated NASA steady-trim comparison')
+    args = parser.parse_args(argv)
     if args.check_nasa_wing_lookup:
         return check_nasa_wing_lookup()
-    if args.phase2_illustrative_hy and args.phase2_hy_mode == 'a31-reference':
-        parser.error('--phase2-illustrative-hy selects illustrative mode and conflicts with a31-reference')
-    hy_mode = 'illustrative' if args.phase2_illustrative_hy else args.phase2_hy_mode
-    if hy_mode == 'a31-reference' and any(
-            raw_args in ([option, 'a31-reference'], [f'{option}=a31-reference'])
-            for option in ('--phase2-hy-mode', '--transition-hy-mode')):
-        return XV15_TRIM_BENCHMARK['report_a31_hy_reference']()
-    hy_reference = None
-    if args.phase2_hy_inputs is not None:
-        if hy_mode not in (None, 'equation') or args.illustrative_rotor_flow or args.trim_benchmark:
-            parser.error('--phase2-hy-inputs uses Phase 2 equation H/Y at the supplied operating condition')
-        try:
-            hy_reference = XV15_HY_INPUTS['load_hy_reference'](args.phase2_hy_inputs)
-        except (OSError, ValueError) as exc:
-            parser.error(f'H/Y reference inputs unavailable — {args.phase2_hy_inputs} — {exc}')
-    if hy_mode is None and not args.illustrative_rotor_flow:
-        hy_mode = 'equation'
-    pitch_mode = args.transition_pitch_mode
-    user_pitch = args.transition_pitch_deg
-    fixed_test_pitch = args.transition_fixed_test_pitch_deg
-    pitch_mode_source = ('--transition-pitch-mode' if pitch_mode is not None else
-                         '--transition-pitch-deg' if user_pitch is not None else
-                         '--transition-fixed-test-pitch-deg' if fixed_test_pitch is not None else 'TMPE CLI default')
-    try:
-        selected_pitch_mode, _ = select_transition_pitch(pitch_mode, user_pitch, fixed_test_pitch)
-    except ValueError as exc:
-        parser.error(str(exc))
-    if args.trim_benchmark:
-        aircraft = Aircraft()
-        XV15_TRIM_BENCHMARK['report_xv15_trim_benchmark'](aircraft, XV15RotorInputs, XV15RotorOperatingPoint,
-                                                XV15InPlaneState, calculate_xv15_rotor_flow, XV15_LATERAL_MAST_TILT_DEG,
-                                                XV15_MAST_TILT_SOURCE,
-                                                blade_inputs=xv15_gtrs_blade_inputs(aircraft), use_report_geometry=True)
-        return
-    cli_audit = {}
-    for key, option, value in (
-        ('rotor_model', '--rotor-model', args.rotor_model),
-        ('transition_end', '--transition-end', args.transition_end),
-        ('timestep', '--dt', args.dt),
-    ):
-        cli_audit[f'{key}_status'] = 'DEFAULTED' if value is None else 'USER-PRESCRIBED'
-        cli_audit[f'{key}_source'] = f'TMPE CLI default for {option}' if value is None else option
-    if args.rotor_model is None:
-        args.rotor_model = 'prototype-collective'
-    if args.transition_end is None:
-        args.transition_end = '0:0'
-    if args.dt is None:
-        args.dt = .1
-    cli_audit.update(timestep_s=args.dt, transition_end_deg=args.transition_end)
-    if args.transition_kinematic is not None and args.transition_start_velocity is not None:
-        parser.error('--transition-start-velocity cannot be combined with --transition-kinematic')
-    if args.transition_kinematic is not None and args.illustrative_rotor_flow:
-        parser.error('--illustrative-rotor-flow applies to the force demonstration')
-    legacy_demo_option = ('--illustrative-transition' if args.illustrative_transition else
-                          '--illustrative-rotor-flow' if args.illustrative_rotor_flow else None)
-    if args.transition_strict and legacy_demo_option:
-        parser.error(f'{legacy_demo_option} requires illustrative mode')
-    mode_option = ('--transition-kinematic' if args.transition_kinematic is not None else
-                   '--transition-force-demo' if args.transition_force_demo else
-                   '--transition-strict' if args.transition_strict else legacy_demo_option)
-    force_demonstration = args.transition_kinematic is None and bool(args.transition_force_demo or legacy_demo_option)
-    body_rate_mode = args.transition_body_rate_mode
-    body_rate_mode_source = '--transition-body-rate-mode' if body_rate_mode else ''
-    if args.transition_body_rates_deg_s is not None:
-        if body_rate_mode == 'fixed':
-            parser.error('--transition-body-rates-deg-s requires prescribed body-rate mode')
-        body_rate_mode = 'prescribed'
-        body_rate_mode_source = body_rate_mode_source or '--transition-body-rates-deg-s'
-    elif body_rate_mode == 'prescribed':
-        parser.error('--transition-body-rate-mode prescribed requires --transition-body-rates-deg-s P:Q:R')
-    if args.transition_start_rates_deg_s is not None:
-        if body_rate_mode is not None:
-            parser.error('--transition-start-rates-deg-s cannot be combined with the Phase 2 body-rate-mode options')
-        body_rate_mode_source = '--transition-start-rates-deg-s'
-    try:
-        prescribed_velocity = initial_velocity = initial_rates = body_rates = illustrative_hub_offsets = None
-        prescribed_start_angles = None
-        if args.transition_kinematic is not None:
-            prescribed_velocity = transition_vector(map(float, args.transition_kinematic.split(':')),
-                                                   '--transition-kinematic', allow_planar=True)
-        if args.transition_start_velocity is not None:
-            initial_velocity = transition_vector(map(float, args.transition_start_velocity.split(':')),
-                                                 '--transition-start-velocity')
-        if args.transition_start_rates_deg_s is not None:
-            degrees_per_second = transition_vector(map(float, args.transition_start_rates_deg_s.split(':')),
-                                                   '--transition-start-rates-deg-s')
-            initial_rates = tuple(map(math.radians, degrees_per_second))
-        if args.transition_body_rates_deg_s is not None:
-            degrees_per_second = transition_vector(map(float, args.transition_body_rates_deg_s.split(':')),
-                                                   '--transition-body-rates-deg-s')
-            body_rates = tuple(map(math.radians, degrees_per_second))
-        if args.transition_demo_hub_offsets_m is not None:
-            offsets = args.transition_demo_hub_offsets_m.split(':')
-            if len(offsets) != 6:
-                raise ValueError('--transition-demo-hub-offsets-m requires LX:LY:LZ:RX:RY:RZ')
-            illustrative_hub_offsets = (
-                transition_vector(map(float, offsets[:3]), 'Left CG-to-hub offset'),
-                transition_vector(map(float, offsets[3:]), 'Right CG-to-hub offset'),
-            )
-        if args.transition_start_height_m is not None:
-            require_finite('--transition-start-height-m', args.transition_start_height_m, 0)
-        if args.transition_start is not None:
-            prescribed_start_angles = tuple(map(float, args.transition_start.split(':')))
-        angle_pairs = [tuple(map(float, pair.split(':'))) for pair in args.nacelle_schedule]
-        end_angles = tuple(map(float, args.transition_end.split(':')))
-        angle_inputs = [*angle_pairs, end_angles]
-        if prescribed_start_angles is not None:
-            angle_inputs.append(prescribed_start_angles)
-        for pair in angle_inputs:
-            if len(pair) != 2:
-                raise ValueError('Nacelle angle pairs must be LEFT:RIGHT')
-            for angle in pair:
-                validate_transition_angle(angle)
-    except ValueError as exc:
-        parser.error(str(exc))
-    if args.rotor_model != 'prototype-collective' and (args.collective_config is not None or args.allow_illustrative_collective):
-        parser.error('collective options require --rotor-model prototype-collective')
-    if args.prototype_ct is not None:
-        if args.rotor_model != 'prototype-fixed-ct':
-            parser.error('--prototype-ct requires --rotor-model prototype-fixed-ct')
-        if not math.isfinite(args.prototype_ct) or args.prototype_ct < 0:
-            parser.error('--prototype-ct must be finite and nonnegative')
-    for flag, value in (('--duration', args.duration), ('--conversion-duration', args.conversion_duration),
-                        ('--transition-duration', args.transition_duration)):
-        if value is not None and (not math.isfinite(value) or value < 0):
-            parser.error(f'{flag} must be finite and nonnegative')
-    if args.dt is not None and (not math.isfinite(args.dt) or args.dt <= 0):
-        parser.error('--dt must be finite and positive')
-    for label, value in (('--transition-pitch-deg', args.transition_pitch_deg),
-                         ('--transition-roll-deg', args.transition_roll_deg),
-                         ('--transition-heading-deg', args.transition_heading_deg)):
-        if value is not None and not math.isfinite(value):
-            parser.error(f'{label} must be finite')
-    if args.polar_source and args.transition_polar is None:
-        parser.error('--polar-source requires --transition-polar')
-    legacy_aero = ('user' if args.transition_polar is not None else
-                   'constants' if args.illustrative_transition else None)
-    if legacy_aero and args.transition_aero not in (None, legacy_aero):
-        parser.error(f'Existing wing source flag requires --transition-aero {legacy_aero}')
-    aero_model = args.transition_aero or legacy_aero or 'nasa'
-    if aero_model == 'user' and args.transition_polar is None:
-        parser.error('--transition-aero user requires --transition-polar FILE')
-    if args.transition_flaps and aero_model != 'nasa':
-        parser.error('--transition-flaps applies only to the NASA wing-pylon lookup')
-    if args.illustrative_rotor_flow and aero_model != 'nasa':
-        parser.error('--illustrative-rotor-flow applies only to the NASA wing-pylon lookup')
-    cli_audit.update(aero_selected_model=aero_model,
-                     aero_model_selection_source=('--transition-aero' if args.transition_aero else
-                        '--transition-polar' if args.transition_polar is not None else
-                        '--illustrative-transition' if args.illustrative_transition else 'TMPE CLI default'))
-    polar = None
-    if aero_model == 'user':
-        try:
-            polar = TransitionPolar.load(args.transition_polar, args.polar_source)
-        except (OSError, ValueError, csv.Error) as exc:
-            parser.error(f'Invalid transition polar: {exc}')
 
-    def load_report_polar():
-        flap_setting = args.transition_flaps or '40:25'
-        flap_pair = tuple(map(float, flap_setting.split(':')))
-        cli_audit.update(transition_flaps_deg=flap_setting,
-                         transition_flaps_status='USER-PRESCRIBED' if args.transition_flaps else 'DEFAULTED',
-                         transition_flaps_source='--transition-flaps' if args.transition_flaps else 'TMPE CLI flap default')
-        try:
-            return XV15WingPylonPolar.load(flap_pair)
-        except OSError as exc:
-            parser.error(f'NASA wing-pylon data unavailable: {exc}')
-        except ValueError as exc:
-            parser.error(str(exc))
-
-    if aero_model == 'nasa':
-        polar = load_report_polar()
-    print('TMPE :: XV-15 HELICOPTER TAKEOFF')
     aircraft = Aircraft()
-    state = AircraftState()
-    print("\nEnter ground-level environmental conditions.")
-
-    input_statuses = {}
-
-    def scenario_input(key, prompt, **options):
-        value, input_statuses[key] = ask_float(prompt, with_status=True, **options)
-        return value
-
-    environment = Environment(
-        air_density=scenario_input('air_density', 'Air density (kg/m^3)', default=1.225, minimum=0, places=3),
-        windspeed=scenario_input('windspeed', 'Wind speed (m/s)', default=5.0, minimum=0),
-        winddirection=scenario_input('winddirection', 'Wind FROM direction (degrees clockwise from north)',
-                                     default=180.0, places=1),
-        temperature=scenario_input('temperature', 'Temperature (degrees C)', default=15.0, places=1),
-        altitude=ask_float('Ground elevation above sea level (m)', default=0.0),
-        input_statuses=input_statuses,
-    )
-
-    collective_options = {}
-    if args.rotor_model == 'prototype-collective':
-        model = LinearCollectiveModel.load(args.collective_config)
-        if args.collective_config is None:
-            illustrative_path = PROJECT_DIR.parent / 'tests' / 'fixtures' / 'collective_illustrative.json'
-            if not args.allow_illustrative_collective and model.parameters.get('parameter_status') != 'calibrated':
-                print('\nXV-15 collective-to-thrust calibration: UNCALIBRATED in the selected configuration; separate left/right blade-pitch inputs are accepted.')
-                print(model.evaluate(0)['reason'])
-                print('Illustrative coefficients are for SOFTWARE TESTING ONLY; NOT validated XV-15 predictions.')
-                while True:
-                    answer = input('Enable illustrative collective testing? [y/N]: ').strip().lower()
-                    if answer in ('y', 'yes', 'n', 'no', ''):
-                        args.allow_illustrative_collective = answer in ('y', 'yes')
-                        break
-                    print('Please answer yes or no.')
-            if args.allow_illustrative_collective:
-                model = LinearCollectiveModel.load(illustrative_path)
-        cli_audit.update(
-            collective_config_status=('USER-PRESCRIBED' if args.collective_config is not None else
-                                      'ILLUSTRATIVE OPT-IN' if args.allow_illustrative_collective else 'DEFAULTED'),
-            collective_config_source=('--collective-config' if args.collective_config is not None else
-                                      'TMPE bundled mathematical-test fixture' if args.allow_illustrative_collective else
-                                      'TMPE bundled collective_model.json'),
-        )
-        pitches = {}
-        for side in ('left', 'right'):
-            while True:
-                theta = ask_float(f'Pilot {side} collective pitch (degrees)')
-                check = model.evaluate(theta, allow_illustrative=args.allow_illustrative_collective)
-                if check['reason'].startswith('Collective outside'):
-                    print(check['reason'])
-                    continue
-                pitches[side] = theta
-                break
-        collective_options = dict(collective_deg=pitches, ct_model=model,
-                                  allow_illustrative=args.allow_illustrative_collective)
-    durations = []
-    for stage, duration, default in (
-        ('Phase 1 takeoff', args.duration, DEFAULT_TAKEOFF_DURATION_S),
-        ('Phase 2 forward-flight', args.transition_duration, DEFAULT_FORWARD_FLIGHT_DURATION_S),
-    ):
-        while duration is None:
-            duration = ask_float(f'{stage} duration (s)', default=default, minimum=0)
-        durations.append(duration)
-    phase1_duration, phase2_duration = durations
-    capture_animation = args.animate or args.animation_export is not None
-    result = simulate_takeoff(aircraft, environment, phase1_duration, args.dt,
-                              rotor_model=args.rotor_model, ct_override=args.prototype_ct,
-                              capture_animation=capture_animation, **collective_options)
-    body_velocity_mode = args.transition_body_velocity_mode
-    body_velocity_mode_source = '--transition-body-velocity-mode' if body_velocity_mode else 'TMPE CLI default'
-    interactive_modes = mode_option is None
-    if interactive_modes:
-        print('\nPhase 2 mode — Yes for strict physics. No for the illustrative force demonstration.')
-        while True:
-            answer = input('Use strict physics for Phase 2? [y/n]: ').strip().lower()
-            if answer in ('y', 'yes', 'n', 'no'):
-                break
-            print('Please answer yes or no.')
-        force_demonstration = answer in ('n', 'no')
-        mode_option = 'Interactive Phase 2 prompt (No)' if force_demonstration else 'Interactive Phase 2 prompt (Yes)'
-        if body_rate_mode is None and initial_rates is None:
-            print('\nPhase 2 body rates — Fixed assumes zero rates. Prescribed uses constant rates for rotor airflow.')
-            while True:
-                answer = input('Phase 2 body rate mode [fixed/prescribed, default fixed]: ').strip().lower()
-                if answer in ('', 'fixed', 'prescribed'):
-                    break
-                print('Please enter fixed or prescribed.')
-            body_rate_mode = answer or 'fixed'
-            body_rate_mode_source = ('Interactive Phase 2 body-rate prompt' if answer else
-                                     'Interactive Phase 2 body-rate prompt (default)')
-            if body_rate_mode == 'prescribed':
-                degrees_per_second = []
-                for axis, label in zip('pqr', ('roll', 'pitch', 'yaw')):
-                    value = ask_float(f'Phase 2 body {label} rate {axis} (deg/s)')
-                    while value is None:
-                        print(f'Enter a value for {axis}, including zero if applicable.')
-                        value = ask_float(f'Phase 2 body {label} rate {axis} (deg/s)')
-                    degrees_per_second.append(value)
-                body_rates = tuple(map(math.radians, degrees_per_second))
-        if body_velocity_mode is None:
-            print('\nPhase 2 body-axis airflow — Calculate uses ground velocity, wind and attitude. '
-                  'Skip leaves U/V/W and dependent flows and forces unavailable.')
-            while True:
-                answer = input('Phase 2 body-axis velocity mode [calculate/skip, default calculate]: ').strip().lower()
-                if not answer or answer in BODY_VELOCITY_MODES:
-                    break
-                print('Please enter calculate or skip.')
-            body_velocity_mode = answer or 'calculate'
-            body_velocity_mode_source = ('Interactive Phase 2 body-velocity prompt' if answer else
-                                         'Interactive Phase 2 body-velocity prompt (default)')
-        if pitch_mode is None and user_pitch is None and fixed_test_pitch is None:
-            pitch_mode, user_pitch, fixed_test_pitch, pitch_mode_source = ask_phase2_pitch()
-    start_height = args.transition_start_height_m
-    start_velocity = prescribed_velocity if prescribed_velocity is not None else initial_velocity
-    if (interactive_modes or sys.stdin.isatty()) and None in (start_height, start_velocity):
-        handoff = initialize_transition(result)
-        start_height, start_velocity = ask_phase2_start(handoff, start_height, start_velocity)
-        if start_velocity is None:
-            handoff = replace(handoff, heading_deg=args.transition_heading_deg or 0.0)
-            _, motion_reason = phase2_trim_airflow(handoff, environment)
-            if pitch_mode == 'nasa-trim' and motion_reason == NASA_TRIM_VERTICAL_REASON:
-                print(NASA_TRIM_VERTICAL_REASON)
-                while True:
-                    answer = input('Enter a forward, level start state or select pitch [state/pitch/stop, default stop]: ')
-                    answer = answer.strip().lower()
-                    if answer in ('', 'state', 'pitch', 'stop'):
-                        break
-                    print('Please enter state, pitch or stop.')
-                if answer == 'state':
-                    start_height, start_velocity = ask_phase2_start(handoff, start_height, None, required=True)
-                elif answer == 'pitch':
-                    pitch_mode, user_pitch, fixed_test_pitch, pitch_mode_source = ask_phase2_pitch()
-        if prescribed_velocity is None:
-            initial_velocity = start_velocity
-    selected_pitch_mode, _ = select_transition_pitch(pitch_mode, user_pitch, fixed_test_pitch)
-    if body_rate_mode is None and initial_rates is None:
-        body_rate_mode, body_rate_mode_source = 'fixed', 'TMPE CLI default'
-    if illustrative_hub_offsets is not None and body_rate_mode != 'prescribed':
-        parser.error('--transition-demo-hub-offsets-m requires prescribed body-rate mode')
-    cli_audit.update(phase2_mode_status='USER-PRESCRIBED', phase2_mode_source=mode_option)
-
-    rotor_input_mode = None
-    if isinstance(polar, XV15WingPylonPolar):
-        rotor_input_mode = ('skipped' if body_velocity_mode == 'skip' else
-                            'illustrative' if args.illustrative_rotor_flow and selected_pitch_mode == 'user' else 'spatial')
-
+    if args.trim_benchmark:
+        return XV15_TRIM_BENCHMARK['report_xv15_trim_benchmark'](
+            aircraft, XV15RotorInputs, XV15RotorOperatingPoint, XV15InPlaneState, calculate_xv15_rotor_flow,
+            XV15_LATERAL_MAST_TILT_DEG, XV15_MAST_TILT_SOURCE,
+            blade_inputs=xv15_gtrs_blade_inputs(aircraft), use_report_geometry=True)
     try:
-        transition = simulate_transition(result, aircraft, environment, polar, phase2_duration, args.dt, end_angles,
-                                         pitch_attitude_deg=user_pitch, pitch_mode=pitch_mode,
-                                         fixed_test_pitch_deg=fixed_test_pitch, pitch_mode_source=pitch_mode_source,
-                                         illustrative_rotor_flow=args.illustrative_rotor_flow,
-                                         heading_deg=args.transition_heading_deg, roll_attitude_deg=args.transition_roll_deg,
-                                         prescribed_velocity_mps=prescribed_velocity,
-                                         prescribed_start_height_m=start_height,
-                                         prescribed_start_angles_deg=prescribed_start_angles,
-                                         initial_velocity_mps=initial_velocity, initial_body_rates_rad_s=initial_rates,
-                                         body_rate_mode=body_rate_mode, body_rates_rad_s=body_rates,
-                                         body_rate_mode_source=body_rate_mode_source,
-                                         illustrative_hub_offsets_m=illustrative_hub_offsets,
-                                         force_demonstration=force_demonstration,
-                                         body_velocity_mode=body_velocity_mode,
-                                         body_velocity_mode_source=body_velocity_mode_source,
-                                         conversion_duration_s=args.conversion_duration, hy_mode=hy_mode,
-                                         allow_illustrative_hy=args.phase2_illustrative_hy, hy_reference=hy_reference,
-                                         capture_animation=capture_animation)
-    except ValueError as exc:
+        require_finite('Air density', args.air_density)
+        require_finite('Wind speed', args.wind_speed, 0)
+        require_finite('Wind bearing', args.wind_from)
+        if args.air_density <= 0 or speed_of_sound_mps(args.temperature) is None:
+            raise ValueError('Air density must be positive and temperature must be above absolute zero')
+        environment = Environment(windspeed=args.wind_speed, winddirection=args.wind_from,
+                                  air_density=args.air_density, temperature=args.temperature)
+        polar = XV15WingPylonPolar.load(tuple(map(float, args.transition_flaps.split(':'))))
+        trace = simulate_flight(aircraft, environment, polar, args.dt)
+    except (ValueError, OSError, OverflowError) as exc:
         parser.error(str(exc))
-    audit_rows = transition['rows'] or [transition['preflight_audit']]
-    for row in audit_rows:
-        row.update(cli_audit)
-    report_run_summary(transition, result, end_angles)
-    report_takeoff_summary(result, phase1_duration)
-    report_timed_transition(transition, args.transition_audit, verbose=args.verbose, show_pitch=False)
-    report_final_state(transition, result)
-    report_status_summary(result, transition, polar, verbose=args.verbose)
-    if angle_pairs:
-        report_transition(sample_nacelle_transition(result, angle_pairs))
-    if args.verbose:
-        report_run_inputs(aircraft, environment, result, phase1_duration, phase2_duration, args.dt, end_angles,
-                          rotor_input_mode=rotor_input_mode, conversion_duration_s=args.conversion_duration)
-        report_takeoff(result)
-        report_xv15_calculations(aircraft, result)
-        report_data_status(result, aircraft, polar)
-        report_inputs_and_assumptions(transition)
-        print('\nTRANSITION EQUATIONS')
-        report_transition_equations(simplified=polar is None, nasa=isinstance(polar, XV15WingPylonPolar),
-                                    prescribed=transition['prescribed'], staged_conversion=True,
-                                    body_velocity_mode=body_velocity_mode)
-    if args.ideal_rated_hover:
-        report_rated_ideal_hover(aircraft, environment)
-    if args.diagnostics or args.verbose:
-        report_takeoff_diagnostics(result, verbose=args.verbose)
-    if args.diagnostics:
-        # Preserve the XML ledger and explicitly separate secondary freestream work.
-        flow = calculate_aoa(state, environment, aircraft.wing_incidence_deg)
-        aero = wing_aerodynamics(flow)
-        print('\nSECONDARY FREESTREAM DIAGNOSTICS — excluded from takeoff balance')
-        report_diagnostics(aircraft, flow, aero, takeoff_result=result)
-    if args.verbose:
-        flow = calculate_aoa(state, environment, aircraft.wing_incidence_deg)
-        report_details(environment, aircraft, wing_aerodynamics(flow))
-        report_aoa(state, aircraft, flow)
-    if args.plot:
-        try:
-            write_plots = runpy.run_path(str(PROJECT_DIR / 'tmpe_plots.py'))['write_plots']
-            for path in write_plots(args.plot, args.plot_dir, result, transition, XV15WingPylonPolar.read_tables):
-                print(f'Plot saved — {path}')
-        except ImportError as exc:
-            print(f'Plots unavailable — Matplotlib could not be loaded ({exc}).')
-        except (OSError, ValueError, csv.Error) as exc:
-            print(f'Plots unavailable — {exc}')
-    if capture_animation:
-        try:
-            # Programmatic callers can load this script from outside the engine directory.
-            sys.path.insert(0, str(PROJECT_DIR))
-            try:
-                show_animation = runpy.run_path(str(PROJECT_DIR / 'tmpe_animation.py'))['show_animation']
-            finally:
-                sys.path.pop(0)
-            trace = build_animation_trace(environment, result, transition, phase1_duration=phase1_duration,
-                                          phase2_duration=phase2_duration)
-            show_animation(trace, export_path=args.animation_export, display=args.animate)
-        except (ImportError, OSError, RuntimeError, ValueError) as exc:
-            print(f'Animation unavailable — {exc}')
+    report_integrated_flight(trace)
+    write_transition_audit(trace['frames'], args.transition_audit, label='Flight audit')
+    if trace['transition_status'] != 'COMPLETED':
+        return 1
+
+    sys.path.insert(0, str(PROJECT_DIR))
+    try:
+        show_animation = runpy.run_path(str(PROJECT_DIR / 'tmpe_animation.py'))['show_animation']
+        show_animation(trace, export_path=args.animation_export)
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        print(f'Animation unavailable — {exc}')
+        return 1
+    finally:
+        sys.path.pop(0)
+    return 0
 
 
 if __name__ == "__main__":

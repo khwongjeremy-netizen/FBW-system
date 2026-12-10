@@ -26,6 +26,11 @@ geometry,blade_count,nb,3,1,NASA CR-166536,B-16,reported,,,Rotor blade count use
 geometry,pitch_flap_coupling,δ3,-15.0,deg,NASA CR-166536,B-16,reported,-0.2617993877991494,rad,Signed pitch-flap coupling for the A-30–A-31 force terms.
 geometry,mast_cant,φm,1.0,deg,NASA CR-166536,B-16,reported,0.017453292519943295,rad,GTRS model input. General design data on B-14 specifies 1° helicopter and 0° airplane.
 geometry,mast_length,lm,4.667,ft,NASA CR-166536,B-16,reported,1.4225016,m,Used for the A-18–A-19 hub offset and local flow.
+geometry,pivot_station,SLSP,300.0,in,NASA CR-166535,21,reported,7.62,m,GTRSIM rotor group Figure 4-3 conversion shaft pivot station.
+geometry,pivot_butt_line,BLSP,193.0,in,NASA CR-166535,21,reported,4.9022,m,GTRSIM rotor group Figure 4-3 right shaft pivot butt line; reflected for the left side.
+geometry,pivot_waterline,WLSP,100.0,in,NASA CR-166535,21,reported,2.54,m,GTRSIM rotor group Figure 4-3 conversion shaft pivot waterline.
+geometry,hover_cg_station,SLCG,299.80,in,NASA CR-166535,28,reported,7.61492,m,"GTRSIM Figure 4-7, 13000 lb / 90 deg nacelles / 40:25 flaps. Holding the sample hover CG during conversion is a TMPE assumption."
+geometry,hover_cg_waterline,WLCG,81.65,in,NASA CR-166535,28,reported,2.07391,m,"GTRSIM Figure 4-7, 13000 lb / 90 deg nacelles / 40:25 flaps. Holding the sample hover CG during conversion is a TMPE assumption."
 geometry,precone_rad,ā0,2.5,deg,NASA CR-166536,B-17,reported,0.04363323129985824,rad,Geometric precone input is distinct from operating coning a0R/L.
 geometry,blade_flapping_inertia_kg_m2,Ib,102.5,slug·ft²,NASA CR-166536,B-16,reported,138.9713397039685,kg·m²,Used in A-22 coning and dynamic flapping relationships.
 geometry,coning_hub_spring_nm_per_rad,KHUB,180000.0,ft·lbf/deg,NASA CR-166536,B-17,reported,13982876.3209456,N·m/rad,Literal A-8 and B-17 unit conversion gives 2.4845° in A-22 at the CR-166537 A-31 condition. Taking the printed number per radian instead gives the reported 2.2096° and is a benchmark inference.

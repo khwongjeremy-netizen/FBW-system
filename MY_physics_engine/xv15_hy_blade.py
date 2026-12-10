@@ -46,6 +46,16 @@ def xv15_hy_blade_inputs():
     return values, tuple(sources)
 
 
+def xv15_hub_geometry_inputs():
+    """Return the reported hover CG, right shaft pivot, and mast length in metres."""
+    rows = _reported_blade_rows()
+    pivot_station, pivot_butt, pivot_waterline, cg_station, cg_waterline, mast_length = (
+        float(rows[field]['calculated_si_value']) for field in (
+            'pivot_station', 'pivot_butt_line', 'pivot_waterline',
+            'hover_cg_station', 'hover_cg_waterline', 'mast_length'))
+    return (cg_station, 0.0, cg_waterline), (pivot_station, pivot_butt, pivot_waterline), mast_length
+
+
 def _normalized_moments(phase_change):
     """Integrate u^n exp(i * phase_change * u) over 0 <= u <= 1, n=0..3."""
     z = 1j * phase_change

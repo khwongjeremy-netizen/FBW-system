@@ -13,15 +13,15 @@ class XV15InflowTests(unittest.TestCase):
     def test_distribution_uses_sideslip_and_saturates_at_upper_breakpoint(self):
         calculate = MODULE['calculate_xv15_inflow_distribution']
         value, reason = calculate(.15, 0)
-        self.assertAlmostEqual(value, 17.807 - .561 * (.15 - .1067))
+        self.assertAlmostEqual(value, 17.807 * .1067 - .561 * (.15 - .1067))
         self.assertEqual(reason, '')
 
         coefficients = (.1, .2, .5, 2, .2)
-        for mu, expected in ((0, .5), (.1, .5), (.15, .6), (.2, .7), (.3, .7)):
+        for mu, expected in ((0, 0), (.05, .025), (.1, .05), (.15, .15), (.2, .25), (.3, .25)):
             value, reason = calculate(mu, 0, coefficients=coefficients)
             self.assertAlmostEqual(value, expected)
             self.assertEqual(reason, '')
-        self.assertAlmostEqual(calculate(.15, math.pi / 2, coefficients=coefficients)[0], .3)
+        self.assertAlmostEqual(calculate(.15, math.pi / 2, coefficients=coefficients)[0], .12)
 
     def test_report_inflow_uses_documented_denominator_and_neutral_ground_factor(self):
         calculate = MODULE['calculate_xv15_induced_inflow']

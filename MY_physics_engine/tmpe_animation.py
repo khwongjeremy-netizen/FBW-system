@@ -1,28 +1,25 @@
-"""Optional, two-dimensional playback of recorded TMPE simulation states."""
+"""Display or export playback of recorded TMPE simulation states."""
 
 from bisect import bisect_right
+from dataclasses import asdict
+import json
 from math import cos, hypot, isfinite, nan, radians, sin
+from os import environ
 from pathlib import Path
+import sys
 from tempfile import NamedTemporaryFile
 from textwrap import shorten
 from time import monotonic
 
-from matplotlib.backend_bases import FigureManagerBase
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.figure import Figure
-from matplotlib.lines import Line2D
-from matplotlib.patches import FancyArrowPatch, Rectangle
-from matplotlib.widgets import Button, Slider
-
 from tmpe_animation_forces import (
     AMBER, CYAN, GRID, MUTED, PANEL, PRESCRIBED, WHITE,
-    draw_rotor_inset, draw_wind, force_readouts, rotor_force_scale,
+    _rotor_in_plane, draw_rotor_inset, draw_wind, force_readouts, rotor_force_scale,
 )
 
 
 BG = '#09131c'
 PHASES = ('Phase 1', 'Conversion', 'Phase 2')
-PHASE_LABELS = ('Phase 1 · Helicopter mode', 'Conversion · Nacelle schedule', 'Phase 2 · Forward flight')
+PHASE_LABELS = ('Phase 1 · Helicopter mode', 'Transition · Nacelle conversion', 'Phase 2 · Forward flight')
 STYLES = {
     'calculated': (CYAN, '-'),
     'illustrative': (AMBER, '--'),
@@ -33,6 +30,7 @@ STYLES = {
 BOUNDARY_HOLD_S = .65
 SCENE_RECT = (.081, .374, .555, .475)
 FIGURE_SIZE = (14.0, 8.4)
+DEFAULT_EXPORT_PATH = Path(__file__).resolve().parents[1] / 'output' / 'tmpe-flight.gif'
 
 
 class PlaybackTimeline:
@@ -73,6 +71,8 @@ def compact(text, width):
 
 
 def trajectory_style(frame):
+    if frame.get('integrated'):
+        return 'assumed' if 'ASSUMED' in frame.get('trajectory_status', '') else 'calculated'
     if frame['phase'] == 'Conversion':
         return 'prescribed'
     if frame['phase'] == 'Phase 1':
@@ -92,6 +92,11 @@ def trajectory_style(frame):
 
 
 def phase_status(frame, trace, final):
+    if trace.get('integrated'):
+        if final and trace.get('transition_status') in ('GROUND CONTACT', 'UNAVAILABLE', 'STOPPED'):
+            return trace['transition_status'].capitalize(), 'unavailable'
+        model = trajectory_style(frame)
+        return 'Integrated motion' + (' · ASSUMED inputs' if model == 'assumed' else ''), model
     requested = trace.get('phase_durations', {}).get(frame['phase'])
     if frame['phase'] == 'Phase 1':
         if requested == 0:
@@ -127,6 +132,11 @@ def phase_status(frame, trace, final):
 
 
 def status_detail(frame, trace, final):
+    if trace.get('integrated'):
+        if final and trace.get('transition_reason'):
+            return trace['transition_reason']
+        return ('ASSUMED thrust and RPM, attitude control, hub geometry and diagonal inertia.'
+                if trace.get('assumptions') else '')
     if frame['phase'] == 'Phase 1':
         motion = frame.get('motion', {})
         if motion.get('status') in ('UNAVAILABLE', 'UNSUPPORTED'):
@@ -161,7 +171,7 @@ def nacelle_roots(position, scale, pitch):
 
 
 def draw_aircraft(ax, frame, position, scale, pitch):
-    """Draw a schematic airframe and the independently prescribed nacelle angles."""
+    """Draw the airframe schematic and its current nacelle angles."""
     artists = []
 
     def outline(points, *, origin=position, angle=pitch, color=WHITE, width=1.5, style='-', zorder=5):
@@ -226,17 +236,26 @@ class AnimationView:
         self.render_at(0.0)
 
     def setup_scene(self):
+        from matplotlib.lines import Line2D
+
         ax = self.scene
         positions = [(row.get('forward_distance_m'), row.get('height_agl_m')) for row in self.frames]
         valid = [(x, y) for x, y in positions if x is not None and y is not None and isfinite(x) and isfinite(y)]
         xs, ys = zip(*valid, (0.0, 0.0))
         aspect = FIGURE_SIZE[0] * SCENE_RECT[2] / (FIGURE_SIZE[1] * SCENE_RECT[3])
-        self.span = max(12.0, max(ys) - min(ys), (max(xs) - min(xs)) / aspect) / .51
+        vertical_span = max(12.0, max(ys) - min(ys))
+        horizontal_span = (max(xs) - min(xs)) / aspect
+        self.track_position = self.trace.get('integrated') and horizontal_span > 2 * vertical_span
+        self.span = (vertical_span if self.track_position else max(vertical_span, horizontal_span)) / .51
+        self.half_width = self.span * aspect / 2
         x_mid = (max(xs) + min(xs)) / 2
         y_mid = (max(ys) + min(ys)) / 2
-        ax.set(xlim=(x_mid - self.span * aspect / 2, x_mid + self.span * aspect / 2),
+        if self.track_position:
+            x_mid = self.frames[0]['forward_distance_m']
+        axis_name = 'North distance (m)' if self.trace.get('integrated') else 'Distance along heading (m)'
+        ax.set(xlim=(x_mid - self.half_width, x_mid + self.half_width),
                ylim=(y_mid - self.span / 2, y_mid + self.span / 2),
-               xlabel='Distance along heading (m)', ylabel='Height above ground (m)')
+               xlabel=axis_name, ylabel='Height above ground (m)')
         ax.set_aspect('equal', adjustable='box')
         ax.set_axisbelow(True)
         ax.grid(color=GRID, lw=.55)
@@ -282,6 +301,8 @@ class AnimationView:
                   labelcolor=MUTED, facecolor=PANEL, edgecolor=GRID, fontsize=8, framealpha=.93)
 
     def setup_timeline(self):
+        from matplotlib.patches import Rectangle
+
         ax = self.timeline_ax
         ax.set(xlim=(0, 3), ylim=(0, 1))
         ax.axis('off')
@@ -297,7 +318,7 @@ class AnimationView:
                     info = f'{duration:g} of {requested:g} s'
                 else:
                     info = f'{duration:g} s'
-            color = CYAN if phase != 'Conversion' else PRESCRIBED
+            color = CYAN if phase != 'Conversion' or self.trace.get('integrated') else PRESCRIBED
             ax.add_patch(Rectangle((index, .10), .965, .13, facecolor=GRID, edgecolor='none'))
             progress = Rectangle((index, .10), 0, .13, facecolor=color, edgecolor='none')
             ax.add_patch(progress)
@@ -342,7 +363,7 @@ class AnimationView:
         draw_rotor_inset(self.rotor, frame, force_scale_n=self.inset_scale)
         if phase != self.wind_phase:
             draw_wind(self.wind, self.trace['wind_velocity_ned_mps'], self.trace['wind_speed_mps'],
-                      self.trace['wind_from_deg'], phase)
+                      self.trace['wind_from_deg'], phase, integrated=self.trace.get('integrated', False))
             self.wind_phase = phase
 
     def draw_state(self, frame):
@@ -363,14 +384,20 @@ class AnimationView:
                      'FIXED TEST VALUE / SOFTWARE ASSUMPTION': 'assumed'}.get(pitch_status, pitch_status.lower())
             pitch += f' ({compact(label, 18)})'
         ground = ' · Grounded' if frame.get('contact_status') == 'GROUNDED' else ''
+        alpha = quantity(frame.get('wing_alpha_deg'), '°')
+        integrated = frame.get('integrated')
+        alpha_readout = f'     Wing AoA  {alpha}' if integrated else ''
+        axes = ('North', 'East', 'N / E / U') if integrated else ('Forward', 'Right', 'F / R / U')
         self.state_text.set_text(
-            f'AGL  {height}{ground}     Forward  {forward}     Right  {lateral}\n'
-            f'Ground velocity F / R / U  {speeds} m/s\n'
+            f'AGL  {height}{ground}     {axes[0]}  {forward}     {axes[1]}  {lateral}\n'
+            f'Ground velocity {axes[2]}  {speeds} m/s\n'
             f'Pitch  {pitch}     Roll  {roll}     Heading  {heading}\n'
-            f'Nacelles  L {left}   /   R {right}'
+            f'Nacelles  L {left}   /   R {right}{alpha_readout}'
         )
 
     def draw_scene(self, index, frame):
+        from matplotlib.patches import FancyArrowPatch
+
         for artist in self.scene_artists:
             artist.remove()
         self.scene_artists = []
@@ -383,6 +410,8 @@ class AnimationView:
         if forward is None or height is None:
             self.attitude_note.set_text('Position unavailable')
             return
+        if self.track_position:
+            self.scene.set_xlim(forward - self.half_width, forward + self.half_width)
         pitch_value = frame.get('pitch_attitude_deg')
         pitch = radians(pitch_value or 0)
         self.attitude_note.set_text('Pitch unavailable · Outline shown level' if pitch_value is None else '')
@@ -390,6 +419,19 @@ class AnimationView:
         position = (forward, height + .46 * scale)
         self.scene_artists.extend(self.scene.plot(forward, height, 'o', color=CYAN, markersize=2.4, zorder=4))
         self.scene_artists.extend(draw_aircraft(self.scene, frame, position, scale, pitch))
+        roll = frame.get('roll_attitude_deg')
+        if frame.get('integrated') and roll is not None:
+            # Rear-view wing line and level reference, independent of the side-view pitch.
+            cx, cy = .924, .866
+            aspect = self.scene.bbox.width / self.scene.bbox.height
+            dx, dy = .042 * cos(radians(roll)), -.042 * sin(radians(roll)) * aspect
+            axes = self.scene.transAxes
+            self.scene_artists.extend(self.scene.plot((cx - .047, cx + .047), (cy, cy), color=MUTED,
+                                                      ls=':', lw=.8, transform=axes))
+            self.scene_artists.extend(self.scene.plot((cx - dx, cx + dx), (cy - dy, cy + dy), color=WHITE,
+                                                      lw=1.3, transform=axes))
+            self.scene_artists.append(self.scene.text(cx, .785, 'Roll view', transform=axes, ha='center',
+                                                      color=MUTED, fontsize=8))
         anchors = nacelle_roots(position, scale, pitch)
         anchors['center'] = body_point(position, scale, pitch, (0, -.27))
         anchors['wing'] = body_point(position, scale, pitch, (.93, .37))
@@ -434,7 +476,7 @@ class AnimationView:
                 value = quantity(force.value_n, ' N', 1)
             else:
                 value = quantity(force.value_n / 1000, ' kN', 2)
-            status = force.status if force.value_n is not None else ''
+            status = force.status.upper() if force.value_n is not None else ''
             if force.value_n and (force.direction is None or force.direction == (0, 0)):
                 status += ' · direction unavailable' if force.direction is None else ' · out of plane'
             self.force_text.append(self.figure.text(
@@ -449,6 +491,8 @@ class AnimationView:
 
 class PlaybackControls:
     def __init__(self, view):
+        from matplotlib.widgets import Button, Slider
+
         self.view = view
         figure = view.figure
         self.time = 0.0
@@ -515,6 +559,8 @@ class PlaybackControls:
 
 def export_gif(trace, export_path):
     """Save sampled playback frames using Matplotlib's headless canvas and Pillow."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
     from PIL import Image
 
     path = Path(export_path).expanduser()
@@ -549,28 +595,101 @@ def export_gif(trace, export_path):
     return path
 
 
-def show_animation(trace, *, export_path=None, display=True):
-    """Export or open the optional visualization after the simulation finishes."""
-    if export_path is not None:
+def export_html(trace, path):
+    """Save a standalone browser player when the GIF libraries are unavailable."""
+    timeline = PlaybackTimeline(trace['frames'])
+    frames = []
+    for offset, frame in zip(timeline.offsets, timeline.frames):
+        frames.append(dict(
+            offset=offset, time=frame['simulation_time_s'], phase=frame['phase'],
+            position=[frame.get(key) for key in ('forward_distance_m', 'lateral_distance_m', 'height_agl_m')],
+            velocity=[frame.get(f'{axis}_velocity_mps') for axis in ('forward', 'lateral', 'vertical')],
+            attitude=[frame.get(key) for key in ('pitch_attitude_deg', 'roll_attitude_deg', 'heading_deg')],
+            nacelles=[frame.get(f'{side}_nacelle_deg') for side in ('left', 'right')],
+            wing_alpha=frame.get('wing_alpha_deg'),
+            forces=[asdict(force) for force in force_readouts(frame)],
+            rotors=[dict(axes=frame.get(f'{side}_mast_force_axes_body'),
+                         h=asdict(_rotor_in_plane(frame, side, 'h')), y=asdict(_rotor_in_plane(frame, side, 'y')))
+                    for side in ('left', 'right')],
+        ))
+    data = dict(frames=frames, duration=timeline.duration, mastScale=rotor_force_scale(timeline.frames),
+                note=' '.join(trace.get('assumptions', ())))
+    template = Path(__file__).with_name('tmpe_animation_player.html').read_text(encoding='utf-8')
+    payload = json.dumps(data, allow_nan=False, separators=(',', ':')).replace('<', '\\u003c')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode='w', encoding='utf-8', suffix='.html', dir=path.parent, delete=False) as temporary:
+        temporary_path = Path(temporary.name)
         try:
-            path = export_gif(trace, export_path)
-            print(f'Animation saved — {path}')
-        except (ImportError, OSError, ValueError, RuntimeError) as exc:
-            print(f'Animation export unavailable — {exc}')
-    if not display:
-        return
+            temporary.write(template.replace('/* TMPE PLAYBACK DATA */', payload))
+            temporary.close()
+            temporary_path.replace(path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    return path
 
+
+def display_animation(trace):
+    from matplotlib.backend_bases import FigureManagerBase
     from matplotlib import pyplot as plt
 
     figure = plt.figure(figsize=FIGURE_SIZE, dpi=90)
     try:
         manager = figure.canvas.manager
         if manager is None or type(manager).show is FigureManagerBase.show:
-            raise RuntimeError('Matplotlib has no interactive display. Use --animation-export PATH.gif.')
+            return False
         manager.set_window_title('TMPE · XV-15 flight visualization')
         view = AnimationView(figure, trace)
         controls = PlaybackControls(view)
-        figure.canvas.draw_idle()
+        controls.toggle(None)
         plt.show(block=True)
+        return True
     finally:
         plt.close(figure)
+
+
+def show_animation(trace, *, export_path=None, display=True):
+    """Start playback automatically, or save it when display is unavailable."""
+    path = None if export_path is None else save_animation(trace, export_path)
+    if display:
+        try:
+            if display_animation(trace):
+                return path
+        except ImportError:
+            path = path or save_animation(trace, DEFAULT_EXPORT_PATH)
+            if path.suffix.lower() == '.html':
+                display_html(path)
+        except (OSError, RuntimeError):
+            pass
+    return path or save_animation(trace, DEFAULT_EXPORT_PATH)
+
+
+def display_html(path):
+    """Open the local player from a graphical session without Matplotlib."""
+    if environ.get('MPLBACKEND', '').lower() == 'agg' or environ.get('CI'):
+        return
+    from subprocess import DEVNULL, TimeoutExpired, run
+
+    try:
+        if sys.platform == 'win32':
+            from os import startfile
+
+            startfile(path)
+        elif sys.platform == 'darwin' and not environ.get('SSH_CONNECTION'):
+            run(('open', path.as_uri()), stdout=DEVNULL, stderr=DEVNULL, timeout=5, check=False)
+        elif environ.get('DISPLAY') or environ.get('WAYLAND_DISPLAY'):
+            run(('xdg-open', path.as_uri()), stdout=DEVNULL, stderr=DEVNULL, timeout=5, check=False)
+    except (OSError, TimeoutExpired):
+        pass  # The saved player is still available to open directly.
+
+
+def save_animation(trace, export_path):
+    path = Path(export_path).expanduser().resolve()
+    if path.suffix.lower() == '.html':
+        path = export_html(trace, path)
+    else:
+        try:
+            path = export_gif(trace, path)
+        except ImportError:
+            path = export_html(trace, path.with_suffix('.html'))
+    print(f'Animation saved — {path}')
+    return path
