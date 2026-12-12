@@ -1,5 +1,7 @@
 import contextlib
+from importlib.util import find_spec
 import io
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -180,3 +182,63 @@ class AnimationTimelineTests(unittest.TestCase):
                     if index:
                         self.assertGreater(offset, timeline.offsets[index - 1])
                         self.assertEqual(timeline.index_at(offset - 1e-6), index - 1)
+
+    def test_html_embeds_custom_state_timing_wind_and_blocker(self):
+        with patch.object(sys, 'path', [str(tmpe.PROJECT_DIR), *sys.path]):
+            from tmpe_animation import export_html
+
+        state = dict(north_distance_m=25, east_distance_m=11, height_agl_m=8,
+                     altitude_msl_m=258, ground_elevation_msl_m=250,
+                     north_velocity_mps=-2, east_velocity_mps=4, vertical_velocity_mps=.5,
+                     pitch_attitude_deg=7, roll_attitude_deg=-5, heading_deg=100,
+                     left_nacelle_deg=87, right_nacelle_deg=85)
+        trace = dict(frames=(
+            dict(state, phase='Phase 1', simulation_time_s=0),
+            dict(state, phase='Conversion', simulation_time_s=.3),
+            dict(state, phase='Phase 2', simulation_time_s=.52, phase2_requested_mode='STRICT PHYSICS',
+                 audit_record='PREFLIGHT ONLY', first_force_blocker='NASA coefficients unavailable'),
+        ), wind_speed_mps=4, wind_from_deg=90, wind_velocity_ned_mps=(0, -4, 0),
+            phase_durations={'Phase 1': .3, 'Conversion': .22, 'Phase 2': .5},
+            phase_elapsed={'Phase 1': .3, 'Conversion': .22, 'Phase 2': 0}, transition_status='UNAVAILABLE')
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'scenario.html'
+            player = export_html(trace, path).read_text(encoding='utf-8')
+        start = '<script type="application/json" id="flight-data">'
+        data = json.loads(player.split(start)[1].split('</script>')[0])
+        final = data['frames'][-1]
+        self.assertEqual(data['wind'], {'speed': 4, 'bearing': 90, 'velocity': [0, -4, 0]})
+        self.assertEqual(list(data['phaseTiming'].values()), ['0.3 s', '0.22 s', '0 of 0.5 s'])
+        self.assertEqual(final['time'], .52)
+        self.assertEqual(final['position'], [25, 11, 8])
+        self.assertEqual(final['velocity'], [-2, 4, .5])
+        self.assertEqual((final['altitudeMSL'], final['groundElevationMSL']), (258, 250))
+        self.assertEqual(final['attitude'], [7, -5, 100])
+        self.assertEqual(final['nacelles'], [87, 85])
+        self.assertEqual(final['trajectory'], 'unavailable')
+        self.assertEqual(final['detail'], 'NASA coefficients unavailable')
+        self.assertFalse(any(force['direction'] for force in final['forces']))
+
+
+@unittest.skipUnless(find_spec('matplotlib'), 'Matplotlib is required for PNG plots')
+class HistoryPlotTests(unittest.TestCase):
+    def test_history_uses_exact_samples_and_leaves_unavailable_loads_blank(self):
+        with patch.object(sys, 'path', [str(tmpe.PROJECT_DIR), *sys.path]):
+            from tmpe_plots import history_figure
+
+        frames = (
+            dict(phase='Phase 1', simulation_time_s=0, height_agl_m=15, north_distance_m=50, east_distance_m=33),
+            dict(phase='Phase 1', simulation_time_s=.27, height_agl_m=17, north_distance_m=51, east_distance_m=34),
+            dict(phase='Conversion', simulation_time_s=.27, left_nacelle_deg=90, right_nacelle_deg=70),
+            dict(phase='Conversion', simulation_time_s=.52, left_nacelle_deg=40, right_nacelle_deg=10),
+            dict(phase='Phase 2', simulation_time_s=.52, lift_n=None, drag_n=None),
+        )
+        figure = history_figure(trace=dict(frames=frames, transition_status='UNAVAILABLE'))
+        height, position = figure.axes[:2]
+        self.assertEqual(list(height.lines[0].get_xdata()), [0, .27])
+        self.assertEqual(list(height.lines[0].get_ydata()), [15, 17])
+        self.assertEqual([list(line.get_ydata()) for line in position.lines], [[50, 51], [33, 34]])
+        nacelles, lift, drag = figure.axes[4:7]
+        self.assertEqual([list(line.get_ydata()) for line in nacelles.lines], [[90, 40], [70, 10]])
+        self.assertFalse(lift.lines)
+        self.assertFalse(drag.lines)

@@ -77,7 +77,9 @@ def _phase1_thrust(frame, side):
     rotor = frame.get(side, {})
     value = rotor.get('value')
     vector = frame.get(f'{side}_thrust_body_n')
-    side_vector = None if vector is None else (vector[0], -vector[2])
+    rotation = frame.get('level_to_body')
+    side_vector = (_body_to_side(vector, rotation) if rotation is not None
+                   else None if vector is None else (vector[0], -vector[2]))
     status = rotor.get('source_status') or rotor.get('calibration_status') or rotor.get('status')
     model = frame.get('rotor_model')
     source = {'prototype-fixed-ct': 'Fixed CT / RPM', 'prototype-collective': 'Local collective CT'}.get(model)
@@ -96,7 +98,10 @@ def _phase2_thrust(frame, side):
         return _readout(f'{side.title()} thrust', value, direction, 'ILLUSTRATIVE', source='Held Phase 1 axial thrust',
                         reason=frame.get(prefix + 'reason', '') if not finite(value) else '', anchor=side)
     value = frame.get(prefix + 't_n')
-    vector = tuple(frame.get(prefix + f'body_{axis}_axial_contribution_n') for axis in ('forward', 'right', 'down'))
+    vector = frame.get(f'{side}_thrust_body_n')
+    if vector is None:
+        vector = tuple(frame.get(prefix + f'body_{axis}_axial_contribution_n')
+                       for axis in ('forward', 'right', 'down'))
     direction = _side_components(_body_to_side(vector, frame.get('level_to_body')), value)
     source = frame.get(prefix + 't_source') or ''
     status = frame.get(prefix + 't_status')
@@ -155,7 +160,8 @@ def force_readouts(frame):
         left, right = (_phase1_thrust(frame, side) for side in SIDES)
         balance = frame.get('balance', {})
         net = balance.get('net_vertical_force_n')
-        weight = _readout('Weight', balance.get('aircraft_weight_n'), (0.0, -1.0), source=WEIGHT_SOURCE,
+        weight = _readout('Weight', balance.get('aircraft_weight_n'), (0.0, -1.0),
+                          source=frame.get('weight_source') or WEIGHT_SOURCE,
                           reason=balance.get('reason', '') if balance.get('aircraft_weight_n') is None else '')
         net_status = 'ILLUSTRATIVE' if 'illustrative' in (left.status, right.status) else (
             'ASSUMED' if 'assumed' in (left.status, right.status) else balance.get('status'))
@@ -270,15 +276,16 @@ def _draw_mast(ax, frame, side, cx, h, y, force_scale_n):
         if axes_available and force_scale_n and h.value_n:
             fraction = h.value_n / force_scale_n
             _load_arrow(ax, hub, h_side, fraction, h.status)
-    # The Y rails share the body-right display direction. The left and right
-    # local mast frames have opposite lateral signs in the TMPE projection.
-    lateral_sign = math.copysign(1.0, axes[1][1]) if axes_available else (-1 if side == 'left' else 1)
     ax.plot([cx - .9, cx + .9], [1.53, 1.53], color=MUTED, lw=.9, ls=':')
     ax.plot(cx, 1.53, marker='o', color=WHITE, markersize=3)
-    ax.text(cx + 1.06 * lateral_sign, 1.53, '+Yₘ', color=MUTED, size=7.4,
-            ha='right' if lateral_sign < 0 else 'left', va='center')
-    if force_scale_n and y.value_n:
-        _load_arrow(ax, (cx, 1.53), (lateral_sign, 0.0), y.value_n / force_scale_n, y.status)
+    if axes_available:
+        # Both rails use body-right as the display direction.
+        lateral_component = axes[1][1]
+        sign = math.copysign(1.0, lateral_component)
+        ax.text(cx + 1.06 * sign, 1.53, '+Yₘ', color=MUTED, size=7.4,
+                ha='right' if sign < 0 else 'left', va='center')
+        if force_scale_n and y.value_n:
+            _load_arrow(ax, (cx, 1.53), (lateral_component, 0.0), y.value_n / force_scale_n, y.status)
     orientation = f'{angle:.1f}° nacelle' if finite(angle) else 'Nacelle angle unavailable'
     ax.text(cx, 3.91, f'{side.title()} rotor  /  {orientation}', color=WHITE, size=8.4, ha='center', va='center')
 
@@ -310,8 +317,8 @@ def draw_rotor_inset(ax, frame, *, force_scale_n=None):
         _inset_readout(ax, cx - 1.73, .64, y)
 
 
-def draw_wind(ax, wind_ned, speed, from_deg, phase, *, integrated=False):
-    """Draw TMPE's true-north wind input and its direction of travel."""
+def draw_wind(ax, wind_ned, speed, from_deg, phase, *, integrated=False, heading_deg=None):
+    """Draw meteorological wind and the aircraft nose on a true-north compass."""
     _panel(ax, 8, 2.4)
     cx, cy, radius = 1.1, 1.11, .69
     aspect = _screen_aspect(ax)
@@ -326,18 +333,23 @@ def draw_wind(ax, wind_ned, speed, from_deg, phase, *, integrated=False):
     caption = ''
     if (wind_ned is not None and len(wind_ned) == 3 and all(map(finite, wind_ned))
             and finite(speed) and speed >= 0 and finite(from_deg)):
-        title = f'Wind FROM {from_deg:g}° true   ·   {speed:g} m/s'
+        title = f'Wind FROM {from_deg % 360:g}° true   ·   {speed:g} m/s'
         north, east, _ = wind_ned
         if speed > 0:
             dx, dy = radius * east / speed, radius * north / speed * aspect
             _arrow(ax, (cx - dx, cy - dy), (dx * 2, dy * 2), CYAN)
-            caption = f'Velocity  N {north + 0.0:+.2f} / E {east + 0.0:+.2f} m/s'
+            caption = f'Airflow arrow  ·  N {north + 0.0:+.2f} / E {east + 0.0:+.2f} m/s'
         else:
             ax.plot(cx, cy, marker='o', color=CYAN, markersize=4)
             caption = 'Calm wind input'
     ax.text(2.35, 1.8, title, color=WHITE, size=9.4, weight='bold', va='top')
     if phase == 'Phase 1' and not integrated:
-        caption = '\n'.join(filter(None, (caption, 'not included in this Phase 1 force calculation')))
+        caption = '\n'.join(filter(None, (caption, 'Vertical-only motion model')))
     elif phase == 'Conversion' and not integrated:
         caption = '\n'.join(filter(None, (caption, 'Nacelle schedule only')))
+    if finite(heading_deg):
+        heading = math.radians(heading_deg)
+        _arrow(ax, (cx, cy), (.57 * radius * math.sin(heading), .57 * radius * math.cos(heading) * aspect),
+               WHITE, 'dotted', head_size=8)
+        caption = '\n'.join(filter(None, (caption, f'Nose marker  ·  Heading {heading_deg % 360:.1f}° true')))
     ax.text(2.35, 1.26, caption, color=MUTED, size=8.0, va='top', linespacing=1.32)

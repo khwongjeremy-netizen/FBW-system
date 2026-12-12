@@ -1,4 +1,4 @@
-"""Terminal review of the inputs and retained states of an integrated flight."""
+"""Terminal review of scenario inputs, recorded states and diagnostic blockers."""
 
 from collections import Counter
 import math
@@ -114,10 +114,11 @@ def checkpoint_table(title, checkpoints, columns):
 
 
 def report_checkpoints(checkpoints):
-    checkpoint_table('Position and velocity (N = north, E = east, altitude above runway)', checkpoints, (
+    checkpoint_table('Position and velocity (N = north, E = east, AGL = above the runway)', checkpoints, (
         ('Run [s]', table_number('simulation_time_s', digits=3)),
         ('N pos [m]', table_number('north_distance_m')), ('E pos [m]', table_number('east_distance_m')),
-        ('AGL [m]', table_number('height_agl_m')), ('N vel [m/s]', table_number('north_velocity_mps')),
+        ('AGL [m]', table_number('height_agl_m')), ('MSL [m]', table_number('altitude_msl_m')),
+        ('N vel [m/s]', table_number('north_velocity_mps')),
         ('E vel [m/s]', table_number('east_velocity_mps')), ('Up [m/s]', table_number('vertical_velocity_mps')),
         ('Air [m/s]', table_number('airspeed_mps')),
     ))
@@ -216,16 +217,25 @@ def report_wing_status(rows):
             source = gap.get(f'{name}_lookup_source', '')
             time = number(gap['simulation_time_s'], 3)
             print_note(f'{name.upper()} fallback (first at run time {time} s)', f'{source}. {reason}')
-    if any(row.get('wing_pylon_lookup_query') == 'NOT QUERIED' for row in rows):
+    if any(row.get('wing_pylon_lookup_query') == 'NOT QUERIED' and row.get('q_pa') == 0 for row in rows):
         print('Wing lookup unavailable at zero chord-plane airflow. Dynamic pressure is zero in that plane.')
+    blockers = dict.fromkeys(row['aero_reason'] for row in rows
+                             if row.get('cl') is None and row.get('cd') is None and row.get('aero_reason'))
+    for reason in blockers:
+        print_note('Wing loads unavailable', reason)
 
 
 def report_flight(trace, inputs):
     rows = trace['frames']
     final = rows[-1]
+    strict = trace.get('physics_mode') == 'strict'
     print(f'\nFLIGHT RESULTS — {trace["transition_status"]}')
     print(f'Phase 1 + transition + Phase 2 — {phase_time_text(trace["phase_elapsed"])}')
-    print(f'Final state — {number(final["height_agl_m"], 1)} m AGL, {number(final["airspeed_mps"], 1)} m/s airspeed')
+    speed = final.get('spatial_airspeed_mps', final.get('airspeed_mps'))
+    print(f'Final recorded state — {number(final["height_agl_m"], 1)} m AGL, '
+          f'{number(final.get("altitude_msl_m"), 1)} m MSL, {number(speed, 1)} m/s airspeed')
+    if strict:
+        print_note('Trajectory', trace['animation_note'])
     if trace.get('transition_reason'):
         print_note('Run stopped', trace['transition_reason'])
     print('Checkpoint times are phase-local unless marked Run. A dash marks an unavailable value.')
@@ -240,6 +250,8 @@ def report_flight(trace, inputs):
         planned = trace['phase_durations'][phase]
         print(f'Elapsed {number(elapsed, 3)} / {number(planned, 3)} s')
         report_checkpoints(closest_checkpoints(phase_rows, phase))
+        if strict and phase != 'Phase 2':
+            continue
         print()
         report_rotor_status(phase_rows)
         report_wing_status(phase_rows)

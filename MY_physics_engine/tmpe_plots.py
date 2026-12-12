@@ -92,61 +92,78 @@ def coefficient_figure(tables_by_coefficient, rows):
     return figure
 
 
-def history_figure(takeoff, transition):
-    """Plot each recorded phase separately, leaving unavailable values blank."""
+def _legacy_history(takeoff, transition):
+    """Read staged results supplied by older programmatic callers."""
     nacelle = takeoff['nacelle_angle_deg']
-    initial_balance = takeoff['history'][0] if takeoff['history'] else takeoff['balance']
-    phase1 = [dict(simulation_time_s=0.0, height_agl_m=0.0, vertical_velocity_mps=0.0,
-                   net_vertical_force_n=initial_balance.get('net_vertical_force_n'))]
-    phase1.extend(dict(row, simulation_time_s=row['time_s']) for row in takeoff['history'])
-    for row in phase1:
-        row.update(forward_velocity_mps=0.0, left_nacelle_deg=nacelle, right_nacelle_deg=nacelle)
-
+    phase1 = takeoff.get('animation_frames') or [
+        dict(row, simulation_time_s=row['time_s'], left_nacelle_deg=nacelle, right_nacelle_deg=nacelle)
+        for row in takeoff['history']
+    ]
     conversion = transition.get('conversion') or {}
-    phase1_end = takeoff['elapsed_s']
-    conversion_end = phase1_end + conversion.get('elapsed_s', 0.0)
-    conversion_rows = [
-        dict(checkpoint, simulation_time_s=phase1_end + checkpoint['conversion_time_s'],
-             height_agl_m=takeoff['motion']['height_agl_m'],
-             vertical_velocity_mps=takeoff['motion']['vertical_velocity_mps'], forward_velocity_mps=0.0)
+    conversion_rows = conversion.get('animation_frames') or [
+        dict(checkpoint, simulation_time_s=takeoff['elapsed_s'] + checkpoint['conversion_time_s'])
         for checkpoint in conversion.get('checkpoints', ())
     ]
-    phase2 = transition['rows']
-    phases = (phase1, conversion_rows, phase2)
+    return tuple(dict(row, phase=phase)
+                 for phase, rows in zip(('Phase 1', 'Conversion', 'Phase 2'),
+                                        (phase1, conversion_rows, transition['rows'])) for row in rows)
+
+
+def _history_value(row, key):
+    if key == 'net_up_n' and key not in row:
+        return row.get('net_vertical_force_n', (row.get('balance') or {}).get('net_vertical_force_n'))
+    return row.get(key)
+
+
+def history_figure(takeoff=None, transition=None, *, trace=None):
+    """Plot the captured samples separately by phase, leaving unavailable values blank."""
+    frames = _legacy_history(takeoff, transition) if trace is None else trace['frames']
+    phases = defaultdict(list)
+    for frame in frames:
+        phases[frame['phase']].append(frame)
+    geographic = any(row.get('north_distance_m') is not None for row in frames)
+    horizontal_velocity = ((('north_velocity_mps', 'North'), ('east_velocity_mps', 'East')) if geographic else
+                           (('forward_velocity_mps', 'Forward'), ('lateral_velocity_mps', 'Right')))
+    horizontal_position = ((('north_distance_m', 'North'), ('east_distance_m', 'East')) if geographic else
+                           (('forward_distance_m', 'Forward'), ('lateral_distance_m', 'Right')))
     series_by_panel = (
         ('Height above ground (m)', 1, (('height_agl_m', 'Height'),)),
-        ('Ground speed components (m/s)', 1,
-         (('forward_velocity_mps', 'Forward'), ('vertical_velocity_mps', 'Up'))),
+        ('Ground position components (m)', 1, horizontal_position),
+        ('Ground velocity components (m/s)', 1, (*horizontal_velocity, ('vertical_velocity_mps', 'Up'))),
+        ('Aircraft attitude (°)', 1,
+         (('roll_attitude_deg', 'Roll'), ('pitch_attitude_deg', 'Pitch'), ('heading_deg', 'Heading'))),
         ('Nacelle angle (°)', 1, (('left_nacelle_deg', 'Left'), ('right_nacelle_deg', 'Right'))),
         ('Wing lift (kN)', 1000, (('lift_n', 'Lift'),)),
         ('Wing drag (kN)', 1000, (('drag_n', 'Drag'),)),
         ('Net vertical force, up positive (kN)', 1000, (('net_up_n', 'Net vertical force'),)),
     )
-    figure = Figure(figsize=(12.4, 9.1), layout='constrained')
-    axes = figure.subplots(3, 2, sharex=True)
+    figure = Figure(figsize=(12.4, 10.5), layout='constrained')
+    axes = figure.subplots(4, 2, sharex=True)
     figure.suptitle('XV-15 run history', fontsize=18, fontweight='bold')
-    duration = max(conversion_end, phase2[-1]['simulation_time_s'] if phase2 else 0)
+    duration = max((row['simulation_time_s'] for row in frames), default=0)
+    time_span = duration or 1
+    conversion_rows = phases['Conversion']
+    integrated = bool(trace and trace.get('integrated'))
 
     for axis, (title, scale, series) in zip(axes.flat, series_by_panel):
         axis.set_title(title, loc='left', fontsize=11, fontweight='bold')
         axis.grid(color=GRID_COLOR, linewidth=.65)
         if conversion_rows:
-            axis.axvspan(phase1_end, conversion_end, color='#e9edf2', zorder=0)
+            axis.axvspan(conversion_rows[0]['simulation_time_s'], conversion_rows[-1]['simulation_time_s'],
+                         color='#e9edf2', zorder=0)
         has_values = False
         for index, (key, label) in enumerate(series):
             label_for_phase = label
-            color = PRIMARY_COLOR if index == 0 else SECONDARY_COLOR
-            linestyle = '-' if index == 0 else '--'
-            for phase_index, phase_rows in enumerate(phases):
-                phase_key = 'net_vertical_force_n' if key == 'net_up_n' and phase_index == 0 else key
-                values = [row.get(phase_key) for row in phase_rows]
-                if not any(value is not None for value in values):
+            color = (PRIMARY_COLOR, SECONDARY_COLOR, '#46577e')[index]
+            linestyle = ('-', '--', ':')[index]
+            for phase_rows in phases.values():
+                values = [_history_value(row, key) for row in phase_rows]
+                if not any(value is not None and isfinite(value) for value in values):
                     continue
                 axis.plot([row['simulation_time_s'] for row in phase_rows],
-                          [nan if value is None else value / scale for value in values],
+                          [value / scale if value is not None and isfinite(value) else nan for value in values],
                           color=color, linestyle=linestyle, linewidth=1.65,
-                          marker='.', markersize=3.5, label=label_for_phase,
-                          drawstyle='steps-pre' if phase_key == 'net_vertical_force_n' else 'default')
+                          marker='.', markersize=3.5, label=label_for_phase)
                 label_for_phase = '_nolegend_'
                 has_values = True
         if not has_values:
@@ -155,21 +172,27 @@ def history_figure(takeoff, transition):
             axis.set_yticks([])
         elif len(series) > 1:
             axis.legend(loc='best', frameon=False, fontsize=9)
-        axis.set_xlim(-.025 * max(duration, 1), 1.025 * max(duration, 1))
+        axis.set_xlim(-.025 * time_span, 1.025 * time_span)
     for axis in axes[-1]:
         axis.set_xlabel('Total elapsed time (s)')
 
-    audit = phase2[0] if phase2 else transition.get('preflight_audit', {})
-    mode = {'PRESCRIBED KINEMATIC': 'prescribed kinematic',
-            'ILLUSTRATIVE PLANAR FORCE DEMONSTRATION': 'illustrative planar demonstration',
-            'STRICT PHYSICS': 'strict physics'}.get(audit.get('phase2_requested_mode'), 'forward flight')
-    status = {'PRESCRIBED': 'completed', 'CALCULATED': 'completed',
-              'GROUND CONTACT': 'ground contact', 'UNAVAILABLE': 'stopped early' if phase2 else 'blocked'}
-    notes = [f"Phase 2 {mode} · {status.get(transition['status'], transition['status'].lower())}"]
+    phase2 = phases['Phase 2']
+    audit = phase2[0] if phase2 else (transition or {}).get('preflight_audit', {})
+    mode = ('illustrative integrated model' if integrated else
+            (audit.get('phase2_requested_mode') or 'staged flight').lower())
+    status = (trace['transition_status'] if trace is not None else transition['status']).lower()
+    notes = [f'Run {mode} · {status}']
     if conversion_rows:
-        notes.insert(0, 'Shaded region · prescribed nacelle conversion')
-    if any((row.get('ground_support_n') or 0) > 0 for row in phase1):
-        notes.append('Phase 1 vertical force is shown before ground support is applied.')
+        notes.append('Shaded region · integrated conversion with scheduled nacelles' if integrated else
+                     'Shaded region · prescribed nacelle conversion')
+    ground_elevation = next((row['ground_elevation_msl_m'] for row in frames
+                             if row.get('ground_elevation_msl_m') is not None), None)
+    if ground_elevation is not None:
+        notes.append(f'Ground elevation {ground_elevation:g} m MSL')
+    if trace and trace.get('wind_speed_mps') is not None and trace.get('wind_from_deg') is not None:
+        notes.append(f"Wind from {trace['wind_from_deg'] % 360:g}° true at {trace['wind_speed_mps']:g} m/s")
+    if any((row.get('ground_support_n') or 0) > 0 for row in phases['Phase 1']):
+        notes.append('Phase 1 vertical force is shown before ground support.')
     figure.supxlabel('\n'.join(notes), fontsize=9.5, color='#475569')
     return figure
 
@@ -187,10 +210,11 @@ def save_png(figure, output_dir, prefix):
     return path
 
 
-def write_plots(selection, output_dir, takeoff, transition, read_tables):
+def write_plots(selection, output_dir, takeoff=None, transition=None, read_tables=None, *, trace=None):
     output_dir.mkdir(parents=True, exist_ok=True)
     if selection in ('coefficients', 'all'):
         tables = {coefficient: read_tables(coefficient) for coefficient in ('cl', 'cd')}
-        yield save_png(coefficient_figure(tables, transition['rows']), output_dir, 'nasa_wing_coefficients_')
+        samples = transition['rows'] if trace is None else trace['frames']
+        yield save_png(coefficient_figure(tables, samples), output_dir, 'nasa_wing_coefficients_')
     if selection in ('history', 'all'):
-        yield save_png(history_figure(takeoff, transition), output_dir, 'tmpe_flight_history_')
+        yield save_png(history_figure(takeoff, transition, trace=trace), output_dir, 'tmpe_flight_history_')

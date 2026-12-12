@@ -11,12 +11,13 @@
   canvas { width: 100%; display: block; margin: 0.75rem 0; background: #101f29; }
   .controls { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
   input { flex: 1; min-width: 10rem; accent-color: #62e5e0; }
-  #note, #loads { color: #a7bbc6; font-size: 0.9rem; }
+  #note, #loads, #timing { color: #a7bbc6; font-size: 0.9rem; }
 </style>
 <main>
   <h1>TMPE flight playback</h1>
   <p id="clock"></p>
-  <canvas width="1060" height="420" aria-label="Flight path, side-view airframe, forces, and mast axes"></canvas>
+  <p id="timing"></p>
+  <canvas width="1060" height="420" aria-label="Flight path, airframe, forces, mast axes, and wind compass"></canvas>
   <div class="controls">
     <button type="button" id="play">Pause</button>
     <input id="seek" type="range" min="0" step="0.01" value="0" aria-label="Playback time">
@@ -29,31 +30,38 @@
 </main>
 <script type="application/json" id="flight-data">/* TMPE PLAYBACK DATA */</script>
 <script>
-  const {frames, duration, mastScale, defaultSpeed, speedOptions, note} = JSON.parse(document.getElementById('flight-data').textContent);
+  const {frames, duration, geographic, mastScale, defaultSpeed, speedOptions, phaseTiming, wind, note} =
+    JSON.parse(document.getElementById('flight-data').textContent);
   const ctx = document.querySelector('canvas').getContext('2d');
   const play = document.getElementById('play');
   const seek = document.getElementById('seek');
   const speed = document.getElementById('speed');
-  const color = {calculated: '#62e5e0', assumed: '#ffc57c', illustrative: '#ffc57c', prescribed: '#aeb7ff'};
+  const color = {calculated: '#62e5e0', assumed: '#ffc57c', illustrative: '#ffc57c',
+                 prescribed: '#aeb7ff', unavailable: '#a7bbc6', heading: '#eaf5f8'};
+  const phaseLabel = {'Phase 1': 'Phase 1', Conversion: 'Nacelle conversion', 'Phase 2': 'Phase 2'};
   seek.max = duration;
   for (const rate of speedOptions) speed.add(new Option(`${rate}×`, rate));
   speed.value = defaultSpeed;
-  document.getElementById('note').textContent = note;
+  document.getElementById('timing').textContent = Object.entries(phaseTiming)
+    .map(([phase, elapsed]) => `${phaseLabel[phase]} ${elapsed}`).join('   ·   ');
 
-  let minX = 0, maxX = 0, minZ = 0, maxZ = 0, peak = 1;
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity, peak = 1;
   for (const frame of frames) {
     const [x, , z] = frame.position;
     if (x !== null && z !== null) {
       minX = Math.min(minX, x); maxX = Math.max(maxX, x);
       minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
     }
-    for (const force of frame.forces) peak = Math.max(peak, Math.abs(force.value_n || 0));
+    for (const force of frame.forces) {
+      if (force.direction && force.value_n !== null) peak = Math.max(peak, Math.abs(force.value_n));
+    }
   }
+  if (!Number.isFinite(minX)) minX = maxX = minZ = maxZ = 0;
   const scaleX = 450 / Math.max(10, maxX - minX), scaleZ = 240 / Math.max(10, maxZ - minZ);
   const project = (x, z) => [310 + (x - (minX + maxX) / 2) * scaleX,
                             220 - (z - (minZ + maxZ) / 2) * scaleZ];
   const angle = degrees => (degrees ?? 0) * Math.PI / 180;
-  const fmt = (value, units) => value === null ? 'unavailable' : `${value.toFixed(1)} ${units}`;
+  const fmt = (value, units) => value === null ? 'unavailable' : `${value.toFixed(1)}${units === '°' ? '' : ' '}${units}`;
 
   function line(points, stroke, width = 1) {
     ctx.beginPath();
@@ -105,7 +113,7 @@
   function drawMast(rotor, i, nacelle) {
     const x = 721 + 207 * i, y = 136;
     label(`${['Left', 'Right'][i]} rotor  ·  ${fmt(nacelle, '°')}`, x - 57, 61);
-    if (rotor.axes) {
+    if (rotor.axes && rotor.axes.every(axis => axis !== null)) {
       const [h, lateral, t] = rotor.axes;
       for (const [axis, name] of [[h, '+Xₘ'], [t, '+Zₘ']]) {
         const dx = -axis[0], dy = -axis[2];
@@ -134,6 +142,59 @@
     }
   }
 
+  function drawWind(frame) {
+    const cx = 668, cy = 373, radius = 23;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, 2 * Math.PI);
+    ctx.strokeStyle = '#50636f';
+    ctx.stroke();
+    label('N', cx - 5, cy - radius - 4, color.unavailable);
+    label('E', cx + radius + 3, cy + 4, color.unavailable);
+    label('S', cx - 4, cy + radius + 13, color.unavailable);
+    label('W', cx - radius - 15, cy + 4, color.unavailable);
+    if (wind.speed !== null && wind.bearing !== null && wind.velocity !== null) {
+      const [north, east] = wind.velocity;
+      label(`Wind FROM ${fmt((wind.bearing % 360 + 360) % 360, '°')} true  ·  ${fmt(wind.speed, 'm/s')}`, 719, 350);
+      if (wind.speed > 0) {
+        const dx = radius * east / wind.speed, dy = -radius * north / wind.speed;
+        arrow(cx - dx, cy - dy, 2 * dx, 2 * dy, 'calculated');
+        label(`Airflow arrow  ·  N ${fmt(north, 'm/s')} / E ${fmt(east, 'm/s')}`, 719, 371, color.calculated);
+      } else {
+        label('Calm wind input', 719, 371, color.calculated);
+      }
+    } else {
+      label('Wind input unavailable', 719, 350, color.unavailable);
+    }
+    const heading = frame.attitude[2];
+    if (heading !== null) {
+      arrow(cx, cy, 0.65 * radius * Math.sin(angle(heading)), -0.65 * radius * Math.cos(angle(heading)), 'heading');
+      label(`Nose marker  ·  Heading ${fmt(heading, '°')} true`, 719, 392, color.heading);
+    }
+  }
+
+  function drawPath(index) {
+    let points = [], previous = null;
+    function finish() {
+      if (points.length > 1) {
+        ctx.setLineDash({assumed: [5, 3], illustrative: [5, 3], prescribed: [2, 4]}[previous.trajectory] || []);
+        line(points, color[previous.trajectory], 1.5);
+        ctx.setLineDash([]);
+      }
+      points = [];
+    }
+    for (const sample of frames.slice(0, index + 1)) {
+      const [x, , z] = sample.position;
+      if (x === null || z === null || sample.trajectory === 'unavailable') {
+        finish();
+      } else {
+        if (previous && (sample.phase !== previous.phase || sample.trajectory !== previous.trajectory)) finish();
+        points.push(project(x, z));
+      }
+      previous = sample;
+    }
+    finish();
+  }
+
   function render(time) {
     seek.value = time;
     const index = frames.findLastIndex(frame => frame.offset <= time);
@@ -141,43 +202,52 @@
     ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
     ctx.font = '13px system-ui';
     const ground = project(0, 0)[1];
-    line([[20, ground], [606, ground]], '#50636f');
+    if (ground > 35 && ground < 412) {
+      line([[20, ground], [606, ground]], '#50636f');
+      label('Ground', 20, ground - 7, '#a7bbc6');
+    }
     line([[613, 12], [613, 408]], '#50636f');
-    label('Side view · distance and height', 20, 27);
-    label('Ground', 20, ground - 7, '#a7bbc6');
+    label(`Side view · ${geographic ? 'north' : 'along heading'} and height above ground`, 20, 27);
     label('Rotor mast axes · H along −Xₘ, Y along +Yₘ', 628, 27);
-    const path = frames.slice(0, index + 1)
-      .filter(sample => sample.position[0] !== null && sample.position[2] !== null)
-      .map(sample => project(sample.position[0], sample.position[2]));
-    if (path.length) {
-      line(path, '#62e5e0');
-      const [x, y] = path[path.length - 1];
+    drawPath(index);
+    const [positionX, , height] = frame.position;
+    if (positionX !== null && height !== null) {
+      const [x, y] = project(positionX, height);
       drawAircraft(frame, x, y);
+      if (frame.attitude[0] === null) label('Pitch unavailable · Outline shown level', 20, 404, color.unavailable);
       for (const force of frame.forces) {
-        if (!force.direction || !force.value_n) continue;
+        if (!force.direction || !force.value_n || force.status === 'unavailable') continue;
         const [dx, dz] = force.direction;
         const size = 62 * force.value_n / peak;
         const anchor = {left: -9, right: 8, center: 0, wing: 14}[force.anchor] || 0;
         arrow(x + anchor, y, size * dx, -size * dz, force.status);
       }
+    } else {
+      label('Position unavailable', 20, 404, color.unavailable);
     }
     frame.rotors.forEach((rotor, i) => drawMast(rotor, i, frame.nacelles[i]));
+    drawWind(frame);
     const [pitch, roll, heading] = frame.attitude;
     const rollAngle = angle(roll);
     line([[527, 46], [589, 46]], '#50636f');
     const dx = 25 * Math.cos(rollAngle), dy = 25 * Math.sin(rollAngle);
     if (roll !== null) line([[558 - dx, 46 - dy], [558 + dx, 46 + dy]], '#eaf5f8', 1.5);
     label('Roll view', 533, 77, '#a7bbc6');
-    const phase = frame.phase === 'Conversion' ? 'Transition' : frame.phase;
-    document.getElementById('clock').textContent = `${phase} · ${frame.time.toFixed(2)} s simulated`;
+    document.getElementById('clock').textContent = `${phaseLabel[frame.phase]} · ${frame.time.toFixed(2)} s simulated · ${frame.status}`;
+    const useGeographic = geographic || frame.geographicPosition.slice(0, 2).some(Number.isFinite);
+    const position = useGeographic ? frame.geographicPosition : frame.position;
+    const velocity = useGeographic ? frame.geographicVelocity : frame.velocity;
+    const axes = useGeographic ? 'N / E' : 'forward / right';
     document.getElementById('state').textContent = [
-      `Position ${frame.position.map(x => fmt(x, 'm')).join(' / ')}`,
-      `Velocity ${frame.velocity.map(x => fmt(x, 'm/s')).join(' / ')}`,
+      `Position ${axes}  ${position.slice(0, 2).map(x => fmt(x, 'm')).join(' / ')}`,
+      `Altitude ${fmt(height, 'm')} AGL / ${fmt(frame.altitudeMSL, 'm')} MSL`,
+      `Ground velocity ${axes} / up  ${velocity.map(x => fmt(x, 'm/s')).join(' / ')}`,
       `Pitch ${fmt(pitch, '°')} · Roll ${fmt(roll, '°')} · Heading ${fmt(heading, '°')}`,
-      `Wing AoA ${fmt(frame.wing_alpha, '°')}`
+      `Nacelles ${frame.nacelles.map(x => fmt(x, '°')).join(' / ')} · Wing AoA ${fmt(frame.wing_alpha, '°')}`
     ].join('   |   ');
     document.getElementById('loads').textContent = frame.forces.map(force =>
-      forceText(force) + (force.source ? ` (${force.source})` : '')).join('   ·   ');
+      forceText(force) + (force.source ? ` (${force.source})` : '')).join('   ·   ') || 'Loads unavailable in this phase';
+    document.getElementById('note').textContent = [frame.detail, note].filter(Boolean).join('   ·   ');
   }
 
   let playing = true, time = 0, last = performance.now();

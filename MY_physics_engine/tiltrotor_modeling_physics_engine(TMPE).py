@@ -25,6 +25,7 @@ from pathlib import Path
 import argparse
 from bisect import bisect_left
 from collections.abc import Callable
+from copy import copy
 import csv
 import runpy
 import sys
@@ -361,22 +362,50 @@ class Aircraft:
 
 
 class Environment:
+    """Constant atmosphere and geographic wind for one scenario."""
+
     def __init__(
         self,
         windspeed=5.0,
         winddirection=180.0,
         air_density=1.225,
         temperature=15.0,
-        altitude=0.0,
+        altitude=None,
         *,
+        ground_elevation_msl_m=None,
         input_statuses=None,
     ):
+        if rotor_input_number(windspeed) is None or windspeed < 0:
+            raise ValueError('Wind speed must be finite and nonnegative')
+        if rotor_input_number(winddirection) is None:
+            raise ValueError('Wind-from bearing must be finite')
+        if rotor_input_number(air_density, positive=True) is None:
+            raise ValueError('Air density must be finite and positive')
+        if speed_of_sound_mps(temperature) is None:
+            raise ValueError('Air temperature must be above absolute zero with a finite speed of sound')
+        if ground_elevation_msl_m is None:
+            ground_elevation_msl_m = 0.0 if altitude is None else altitude
+        elif altitude is not None and ground_elevation_msl_m != altitude:
+            raise ValueError('Supply one ground elevation MSL')
+        if rotor_input_number(ground_elevation_msl_m) is None:
+            raise ValueError('Ground elevation MSL must be finite')
         self.windspeed = windspeed
         self.winddirection = winddirection
         self.air_density = air_density
         self.temperature = temperature
-        self.altitude = altitude
+        self.altitude = ground_elevation_msl_m  # Historical name used by the staged API.
         self.input_statuses = {} if input_statuses is None else dict(input_statuses)
+
+    @property
+    def ground_elevation_msl_m(self):
+        return self.altitude
+
+    def altitude_msl_m(self, height_agl_m):
+        """Add runway elevation to clearance, leaving density independent of altitude."""
+        altitude = self.ground_elevation_msl_m + height_agl_m
+        if not math.isfinite(altitude):
+            raise ValueError('Aircraft altitude MSL must be finite')
+        return altitude
 
 
 FLOW_EPS_MPS = 1e-6
@@ -1719,12 +1748,24 @@ def xv15_gtrs_blade_inputs(aircraft):
                             report_input_sources=provenance, **values)
 
 
+def transition_operating_rpm(aircraft):
+    rpm = rotor_input_number(aircraft.hover_rotor_rpm, positive=True)
+    source = getattr(aircraft, 'scenario_rotor_rpm_source', None)
+    status = ('UNAVAILABLE' if rpm is None else 'USER-SUPPLIED / HELD FIXED' if source else HELD_HOVER_RPM_STATUS)
+    return rpm, source or f'rotor.xml: {HOVER_RPM_XML_PATH}', status
+
+
 def transition_rotor_inputs(state, aircraft, *, illustrative=False, takeoff=None, environment=None,
                             use_phase1_thrust=False, body_velocity_mode='calculate'):
     """Build local air-relative inputs and preserve the axial-load provenance."""
     planar = environment is None
     source = 'TMPE Phase 2 planar state' if planar else SPATIAL_ROTOR_FLOW_SOURCE
-    assumptions = 'Operating RPM is held at the accepted XML design-hover value.'
+    rpm, rpm_source, rpm_status = transition_operating_rpm(aircraft)
+    if rpm_status == HELD_HOVER_RPM_STATUS:
+        rpm_source += ' (NASA TM-X-62407 Table 4.5, held through Phase 2)'
+        assumptions = 'Operating RPM is held at the accepted XML design-hover value.'
+    else:
+        assumptions = 'User-supplied operating RPM is held fixed.' if rpm is not None else ''
     if use_phase1_thrust:
         assumptions += ' Per-rotor axial T is held at the Phase 1 value for diagnostics or the force demonstration.'
     if body_velocity_mode == 'skip':
@@ -1753,9 +1794,8 @@ def transition_rotor_inputs(state, aircraft, *, illustrative=False, takeoff=None
         t_source = ('Held Phase 1 axial thrust' + (f' ({thrust_source})' if thrust_source else '')
                     if use_phase1_thrust else 'Requires installed per-rotor axial T at the evaluated Phase 2 point')
         return XV15RotorOperatingPoint(
-            aircraft.hover_rotor_rpm, thrust_n if use_phase1_thrust else None, in_plane_force, in_plane_force,
-            rpm_source=f'rotor.xml: {HOVER_RPM_XML_PATH} (NASA TM-X-62407 Table 4.5, held through Phase 2)',
-            rpm_status=HELD_HOVER_RPM_STATUS,
+            rpm, thrust_n if use_phase1_thrust else None, in_plane_force, in_plane_force,
+            rpm_source=rpm_source, rpm_status=rpm_status,
             t_source=t_source,
             t_status=t_status,
             in_plane_force_source=in_plane_source, in_plane_force_status='ASSUMED',
@@ -4132,7 +4172,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                         body_rate_mode_source='', illustrative_hub_offsets_m=None,
                         body_velocity_mode=None, body_velocity_mode_source='',
                         pitch_mode=None, fixed_test_pitch_deg=None, pitch_mode_source='',
-                        hy_mode=None, allow_illustrative_hy=False, hy_reference=None, capture_animation=False):
+                        hy_mode=None, allow_illustrative_hy=False, hy_reference=None, capture_animation=False,
+                        handoff_state=None):
     """Integrate available forces or evaluate an explicit constant-velocity schedule.
 
     A rotor_flow_provider(state, environment) may supply XV15RotorInputs or
@@ -4184,7 +4225,7 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     for label, value in (('roll', roll_attitude_deg), ('heading', heading_deg)):
         if value is not None:
             require_finite(f'Phase 2 {label}', value)
-    handoff = initialize_transition(takeoff)
+    handoff = initialize_transition(takeoff) if handoff_state is None else handoff_state
     prescribed = prescribed_velocity_mps is not None
     if prescribed and initial_velocity_mps is not None:
         raise ValueError('Supply one Phase 2 velocity, either initial or kinematic')
@@ -4309,9 +4350,9 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
     start_audit['aero_selected_model'] = 'nasa' if nasa else 'constants' if polar is None else 'user'
     if nasa:
         start_audit['flap_deg'], start_audit['flaperon_deg'] = polar.flap_pair
-    rpm = rotor_input_number(aircraft.hover_rotor_rpm, positive=True)
+    rpm, rpm_source, rpm_status = transition_operating_rpm(aircraft)
     assumptions = ['Wind and density are uniform and held constant.',
-                   f'XML design gross mass is held constant. Gravity is {G} m/s² down in the level frame.']
+                   f'Aircraft mass is held constant. Gravity is {G} m/s² down in the level frame.']
     if conversion is None:
         assumptions.append('Left and right nacelles follow a prescribed linear angle schedule.')
     else:
@@ -4328,7 +4369,8 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
         )
         assumptions.append('Phase 2 starts after conversion and holds both nacelles at their targets.')
     if rpm is not None:
-        assumptions.append(f'XML design-hover speed is held at {rpm:g} rpm per rotor.')
+        rpm_basis = 'XML design-hover speed' if rpm_status == HELD_HOVER_RPM_STATUS else 'User-supplied speed'
+        assumptions.append(f'{rpm_basis} is held at {rpm:g} rpm per rotor.')
     if heading_deg is None:
         assumptions.append('Heading defaults to 0° true (north).')
     if skip_body_velocity:
@@ -4473,8 +4515,7 @@ def simulate_transition(takeoff, aircraft, environment, polar, duration_s, times
                 ('thrust_n', rotor['value']),
                 ('rotor_source', rotor.get('source') or rotor['reason']),
                 ('rotor_calibration', rotor.get('source_status', rotor.get('calibration_status', 'UNAVAILABLE'))),
-                ('rotor_rpm', rpm), ('rotor_rpm_status', HELD_HOVER_RPM_STATUS if rpm is not None else 'UNAVAILABLE'),
-                ('rotor_rpm_source', f'rotor.xml: {HOVER_RPM_XML_PATH}'),
+                ('rotor_rpm', rpm), ('rotor_rpm_status', rpm_status), ('rotor_rpm_source', rpm_source),
                 ('hub_u_body_mps', None), ('hub_v_body_mps', None), ('hub_w_body_mps', None),
                 ('hub_u_mast_mps', None), ('hub_v_mast_mps', None), ('hub_w_mast_mps', None),
                 ('in_plane_lambda_zero', None), ('in_plane_induced_inflow', None),
@@ -5390,7 +5431,7 @@ def write_transition_audit(rows, audit_path, *, label='Stage 2 audit'):
     return output_path
 
 
-def write_transition_report(path, fieldnames, rows):
+def write_transition_report(path, fieldnames, rows, *, exact=False):
     try:
         with path.open('x', newline='', encoding='utf-8') as stream:
             writer = csv.DictWriter(stream, fieldnames=fieldnames)
@@ -5398,31 +5439,48 @@ def write_transition_report(path, fieldnames, rows):
             for row in rows:
                 values = {key: row.get(key) for key in fieldnames}
                 # Keep exact time keys so the three reports can be joined on time.
-                writer.writerow({key: format(value, '.8g') if isinstance(value, float) and not key.endswith('_time_s')
+                writer.writerow({key: format(value, '.8g') if not exact and isinstance(value, float) and not key.endswith('_time_s')
                                  else value for key, value in values.items()})
         print(f'Stage 2 report CSV ({len(rows)} rows): {path}')
     except OSError as exc:
+        if exact:
+            raise
         print(f'Stage 2 report CSV UNAVAILABLE — {path} — {exc.strerror or type(exc).__name__}')
 
 
-def report_transition_csvs(result, checkpoints, audit_path):
+def report_transition_csvs(result, checkpoints, audit_path, *, report_dir=None):
     rows = result['rows']
-    if not rows and 'preflight_audit' not in result:
+    in_run_folder = report_dir is not None
+    if not in_run_folder and not rows and 'preflight_audit' not in result:
         return
-    output_path = write_transition_audit(rows or [result['preflight_audit']], audit_path)
-    run_path = output_path or audit_path
-    report_parent = run_path.parent if run_path is not None else Path('output')
-    try:
-        if output_path is None:
-            # A failed audit open can leave the requested name belonging to an earlier run.
-            report_dir = Path(tempfile.mkdtemp(dir=report_parent, prefix='stage2_reports_'))
-        else:
-            report_dir = output_path.with_name(f'{output_path.stem}_reports')
-            report_dir.mkdir()
-    except OSError as exc:
-        print(f'Stage 2 report CSVs UNAVAILABLE — {exc.filename or report_parent}'
-              f' — {exc.strerror or type(exc).__name__}')
-        return
+    if not in_run_folder:
+        output_path = write_transition_audit(rows or [result['preflight_audit']], audit_path)
+        run_path = output_path or audit_path
+        report_parent = run_path.parent if run_path is not None else Path('output')
+        try:
+            if output_path is None:
+                # A failed audit open can leave the requested name belonging to an earlier run.
+                report_dir = Path(tempfile.mkdtemp(dir=report_parent, prefix='stage2_reports_'))
+            else:
+                report_dir = output_path.with_name(f'{output_path.stem}_reports')
+                report_dir.mkdir()
+        except OSError as exc:
+            print(f'Stage 2 report CSVs UNAVAILABLE — {exc.filename or report_parent}'
+                  f' — {exc.strerror or type(exc).__name__}')
+            return
+
+    run_fields = ('run_id', 'sample_index', 'phase', 'phase_time_s', 'simulation_time_s',
+                  'scenario_mode', 'physics_mode', 'nacelle_schedule_status', 'requested_phase_start_time_s',
+                  'air_density_kg_m3', 'temperature_c', 'wind_speed_mps', 'wind_from_deg',
+                  'wind_north_mps', 'wind_east_mps', 'wind_down_mps', 'air_north_mps', 'air_east_mps', 'air_down_mps',
+                  'body_u_mps', 'body_v_mps', 'body_w_mps', 'spatial_airspeed_mps',
+                  'ground_elevation_msl_m', 'height_agl_m', 'altitude_msl_m',
+                  'north_distance_m', 'east_distance_m', 'north_velocity_mps', 'east_velocity_mps',
+                  'roll_attitude_deg', 'pitch_attitude_deg', 'heading_deg', 'heading_target_deg', 'mass_kg') if in_run_folder else ()
+
+    def write_report(filename, fields, selected_rows):
+        write_transition_report(report_dir / filename, tuple(dict.fromkeys(run_fields + fields)),
+                                selected_rows, exact=in_run_folder)
 
     checkpoint_fields = (
         'audit_record', 'phase2_time_s', 'simulation_time_s', 'height_agl_m', 'forward_distance_m',
@@ -5458,17 +5516,18 @@ def report_transition_csvs(result, checkpoints, audit_path):
         )
     companion_rows = []
     for row in rows:
-        aero_reason = compact_aero_reason(row)
+        raw_aero_reason = row.get('aero_reason') or ''
+        aero_reason = compact_aero_reason(row) if raw_aero_reason else ''
         if row is rows[-1]:
             status, reason = result['status'], result['reason']
-            if aero_reason != row['aero_reason']:
-                reason = reason.replace(row['aero_reason'], aero_reason, 1)
+            if aero_reason != raw_aero_reason:
+                reason = reason.replace(raw_aero_reason, aero_reason, 1)
         else:
-            status = 'PRESCRIBED' if result.get('prescribed') else row['force_balance_status']
+            status = 'PRESCRIBED' if result.get('prescribed') else row.get('force_balance_status', row['trajectory_status'])
             reason = '' if result.get('prescribed') else aero_reason
-        balance_reason = row['force_balance_reason']
-        if row['aero_reason'] and aero_reason != row['aero_reason']:
-            balance_reason = balance_reason.replace(row['aero_reason'], aero_reason, 1)
+        balance_reason = row.get('force_balance_reason') or ''
+        if raw_aero_reason and aero_reason != raw_aero_reason:
+            balance_reason = balance_reason.replace(raw_aero_reason, aero_reason, 1)
         companion_rows.append(dict(row, phase2_status=status, phase2_reason=reason,
                                    aero_reason=aero_reason, force_balance_reason=balance_reason,
                                    requested_mast_deg=row.get('beta_m_deg'),
@@ -5478,14 +5537,25 @@ def report_transition_csvs(result, checkpoints, audit_path):
     if preflight is not None:
         companion_rows.append(dict(preflight, phase2_status=result['status'], phase2_reason=result['reason']))
         checkpoint_times.add(None)
-    write_transition_report(report_dir / 'stage2_checkpoints.csv', checkpoint_fields,
-                            [row for row in companion_rows if row['phase2_time_s'] in checkpoint_times])
+    write_report('stage2_checkpoints.csv', checkpoint_fields,
+                 [row for row in companion_rows if row['phase2_time_s'] in checkpoint_times])
     blocker_fields = ('audit_record', 'phase2_time_s', 'phase2_requested_mode', 'first_physics_blocker',
                       'first_force_blocker', 'subsystem', 'missing_inputs')
-    write_transition_report(report_dir / 'stage2_blockers.csv', blocker_fields, [
-        dict({key: row.get(key) for key in blocker_fields[:-2]}, subsystem=label, missing_inputs=row[f'blocker_{group}'])
+    blockers = [
+        dict({key: row.get(key) for key in (*run_fields, *blocker_fields[:-2])},
+             subsystem=label, missing_inputs=row[f'blocker_{group}'])
         for row in companion_rows for group, label in PHASE2_BLOCKER_GROUPS if row.get(f'blocker_{group}')
-    ])
+    ]
+    for row in companion_rows:
+        if row.get('integrated'):
+            for side in ('left', 'right'):
+                for axis in 'hy':
+                    key = f'{side}_rotor_{axis}'
+                    if row.get(f'{key}_n') is None:
+                        blockers.append(dict({field: row.get(field) for field in (*run_fields, *blocker_fields[:-2])},
+                                             subsystem=f'{side.title()} rotor {axis.upper()}',
+                                             missing_inputs=row.get(f'{key}_reason') or 'Component unavailable'))
+    write_report('stage2_blockers.csv', blocker_fields, blockers)
 
     rotor_columns = (
         ('nacelle_deg', 'nacelle_deg'), ('mast_angle_deg', 'beta_m_deg'),
@@ -5573,12 +5643,12 @@ def report_transition_csvs(result, checkpoints, audit_path):
                 first_blockers = (blocker for axis in ('h', 'y') if selected[f'mast_{axis}_n'] is None
                                   for blocker in report_blocker_items(row.get(f'{side}_nasa_rotor_{axis}_first_blockers', '')))
                 first_missing_input = next(first_blockers, missing_in_plane.partition('; ')[0])
-                if row.get('body_velocity_reason') == BODY_VELOCITY_SKIP_REASON or row['audit_record'] == 'PREFLIGHT ONLY':
+                if row.get('body_velocity_reason') == BODY_VELOCITY_SKIP_REASON or row.get('audit_record') == 'PREFLIGHT ONLY':
                     first_missing_input = row['blocker_in_plane_forces']
-            rotor_rows.append(dict(selected, **{key: row.get(key) for key in rotor_run_fields},
+            rotor_rows.append(dict(selected | {key: row.get(key) for key in (*rotor_run_fields, *run_fields)},
                                    phase2_time_s=row['phase2_time_s'], rotor_side=side,
-                                   rotor_model=row['rotor_model'], trajectory_status=row['trajectory_status'],
-                                   trajectory_source=row['trajectory_source'], advance_ratio=row.get(f'mu_{side}'),
+                                   rotor_model=row.get('rotor_model'), trajectory_status=row['trajectory_status'],
+                                   trajectory_source=row.get('trajectory_source'), advance_ratio=row.get(f'mu_{side}'),
                                    advance_ratio_status=row.get(f'{side}_advance_ratio_status'),
                                    advance_ratio_source=row.get(f'{side}_advance_ratio_source'),
                                    advance_ratio_reason=row.get(f'{side}_advance_ratio_reason'),
@@ -5590,7 +5660,7 @@ def report_transition_csvs(result, checkpoints, audit_path):
                                    first_missing_in_plane_input=first_missing_input,
                                    unresolved_in_plane_inputs=missing_in_plane,
                                    rotor_flow_input_note=row.get('rotor_flow_input_note')))
-    write_transition_report(report_dir / 'stage2_rotors.csv', rotor_fields, rotor_rows)
+    write_report('stage2_rotors.csv', rotor_fields, rotor_rows)
 
     aero_fields = (
         'audit_record', 'phase2_time_s', 'trajectory_status', 'trajectory_source', 'phase2_force_balance_role',
@@ -5620,7 +5690,7 @@ def report_transition_csvs(result, checkpoints, audit_path):
         *(f'{name}_lookup_{field}' for name in ('cl', 'cd')
           for field in ('kind', 'csv', 'source', 'rows', 'mach_band', 'interpolation', 'reason')),
     )
-    write_transition_report(report_dir / 'stage2_aero.csv', aero_fields, companion_rows)
+    write_report('stage2_aero.csv', aero_fields, companion_rows)
 
 
 def report_final_state(transition, takeoff):
@@ -6362,10 +6432,12 @@ FLIGHT_PHASES = (('Phase 1', DEFAULT_TAKEOFF_DURATION_S),
 FLIGHT_THRUST_SOURCE = 'ASSUMED speed feedback about the selected prototype CT at fixed rotor RPM'
 FLIGHT_ATTITUDE_SOURCE = ('ASSUMED attitude controller with axial-moment compensation and diagonal inertia '
                           'interpolated between the historical inertia.xml endpoints')
+FLIGHT_HEADING_SOURCE = 'ASSUMED heading control about the selected initial heading or explicit heading target'
 FLIGHT_HUB_SOURCE = ('NASA CR-166535 pp. 21 and 28, GTRSIM shaft pivot and 13,000 lb hover CG. '
                      'CR-166536 p. B-16 mast length. ASSUMED fixed centerline CG and runway waterline zero.')
 FLIGHT_LOAD_LIMITS = ('ASSUMED reduced load model. Omits complete fuselage, tail, rotor hub couples, '
-                      'gear aerodynamics and vibration. Ground contact uses a flat runway and a point clearance.')
+                      'gear aerodynamics and vibration. Ground contact uses a flat runway and a point clearance. '
+                      'Runway rolling and taxiing are outside the model.')
 FLIGHT_ANIMATION_NOTE = 'ASSUMED thrust and attitude control · H/Y from equations with assumed operating inputs'
 FLIGHT_RPM_SOURCE = f'rotor.xml: {HOVER_RPM_XML_PATH}'
 FLIGHT_CT_SOURCE = 'rotor.xml: proprotor_and_drive_system/prototype_thrust_model/thrust_coefficient'
@@ -6381,6 +6453,9 @@ class FlightConfiguration:
     phase_durations_s: tuple = tuple(duration for _, duration in FLIGHT_PHASES)
     rpm_source: str = FLIGHT_RPM_SOURCE
     ct_source: str = FLIGHT_CT_SOURCE
+    heading_target_deg: float | None = None
+    ct_status: str = 'ASSUMED'
+    ct_reason: str = ''
 
     @classmethod
     def from_aircraft(cls, aircraft):
@@ -6428,11 +6503,13 @@ def flight_loads(state, aircraft, environment, polar, nacelle, config, nominal_t
     up = -down
 
     # Test controls blend rotor-borne climb (5 m/s target) into forward flight
-    # (55 m/s target), with a bounded pitch response to vertical speed.
+    # (55 m/s target along the commanded heading), with a bounded pitch response.
+    heading_target = math.radians(config.heading_target_deg)
+    commanded_forward_airspeed = air[0] * math.cos(heading_target) + air[1] * math.sin(heading_target)
     forward_target = 55.0
-    conversion_share = sin_beta**2 * bounded(air[0] / forward_target, 0, 1)**3
+    conversion_share = sin_beta**2 * bounded(commanded_forward_airspeed / forward_target, 0, 1)**3
     hover = bounded(nominal_thrust + .5 * mass * .45 * (5 - up), .7 * nominal_thrust, 1.3 * nominal_thrust)
-    forward = .5 * mass * bounded(.35 * (forward_target - air[0]), 0, 4.5)
+    forward = .5 * mass * bounded(.35 * (forward_target - commanded_forward_airspeed), 0, 4.5)
     thrust = (1 - conversion_share) * hover + conversion_share * forward
     target_pitch = sin_beta * math.radians(bounded(7 - 2.5 * up, -8, 20))
 
@@ -6490,7 +6567,7 @@ def flight_loads(state, aircraft, environment, polar, nacelle, config, nominal_t
     axial_moment = tuple(map(sum, zip(*axial_moments)))
     inertia = tuple(start + mast_deg / 90 * (end - start) for start, end in zip(*inertias))
     rates = state.body_rates_rad_s
-    errors = (-state.roll, target_pitch - state.pitch, -math.remainder(state.yaw, 2 * math.pi))
+    errors = (-state.roll, target_pitch - state.pitch, -math.remainder(state.yaw - heading_target, math.tau))
     # PD feedback applies a bounded torque. Wing and H/Y moments continue
     # to act on the aircraft, alongside the torque of the test controller.
     control_moment = tuple(
@@ -6508,19 +6585,26 @@ def flight_loads(state, aircraft, environment, polar, nacelle, config, nominal_t
         integrated=True, trajectory_status='INTEGRATED / ASSUMED SOFTWARE-TEST CONTROLS',
         level_to_body=rotation, wing_force_basis='body',
         height_agl_m=state.height_agl_m, forward_distance_m=state.north_m, lateral_distance_m=state.east_m,
+        ground_elevation_msl_m=environment.ground_elevation_msl_m,
+        altitude_msl_m=environment.altitude_msl_m(state.height_agl_m),
         north_distance_m=state.north_m, east_distance_m=state.east_m,
         forward_velocity_mps=north, lateral_velocity_mps=east, vertical_velocity_mps=up,
         north_velocity_mps=north, east_velocity_mps=east, down_velocity_mps=down,
         roll_attitude_deg=math.degrees(state.roll), pitch_attitude_deg=math.degrees(state.pitch),
-        heading_deg=math.degrees(state.yaw), body_p_rad_s=rates[0], body_q_rad_s=rates[1], body_r_rad_s=rates[2],
+        heading_deg=math.degrees(state.yaw) % 360, heading_target_deg=config.heading_target_deg,
+        heading_target_source=FLIGHT_HEADING_SOURCE, commanded_forward_airspeed_mps=commanded_forward_airspeed,
+        body_p_rad_s=rates[0], body_q_rad_s=rates[1], body_r_rad_s=rates[2],
         left_nacelle_deg=nacelle, right_nacelle_deg=nacelle,
         mass_kg=mass, aircraft_weight_n=weight, ground_support_n=ground_support, airspeed_mps=airspeed, mach=mach,
-        rotor_baseline_ct=config.rotor_ct, rotor_baseline_ct_status='ASSUMED', rotor_baseline_ct_source=config.ct_source,
+        rotor_baseline_ct=config.rotor_ct, rotor_baseline_ct_status=config.ct_status,
+        rotor_baseline_ct_source=config.ct_source, rotor_baseline_ct_reason=config.ct_reason,
         rotor_baseline_thrust_n=nominal_thrust,
         air_density_kg_m3=environment.air_density, temperature_c=environment.temperature,
         air_density_status=environment.input_statuses.get('air_density', 'PROVIDED'),
         wind_speed_mps=environment.windspeed, wind_from_deg=environment.winddirection,
+        wind_north_mps=wind[0], wind_east_mps=wind[1], wind_down_mps=wind[2],
         air_forward_mps=air[0], air_lateral_mps=air[1], air_down_mps=air[2],
+        air_north_mps=air[0], air_east_mps=air[1],
         body_u_mps=body[0], body_v_mps=body[1], body_w_mps=body[2],
         total_body_fx_n=force_body[0], total_body_fy_n=force_body[1], total_body_fz_n=force_body[2],
         attitude_response_status='INTEGRATED / ASSUMED CONTROLS AND INERTIA',
@@ -6578,22 +6662,46 @@ def advance_flight(state, acceleration, angular_accel, step):
     return next_state, step, impact
 
 
-def simulate_flight(aircraft, environment, polar, timestep_s=.1, *, initial=FlightState(), config=None):
-    """Carry one retained six-axis state through takeoff, conversion and forward flight."""
-    if not .01 <= timestep_s <= .1:
+def flight_timing(timestep_s, phase_durations_s):
+    if rotor_input_number(timestep_s) is None or not .01 <= timestep_s <= .1:
         raise ValueError('Timestep must be within 0.01–0.1 s')
-    if initial.height_agl_m < 0 or not all(map(math.isfinite, (
-            initial.height_agl_m, initial.north_m, initial.east_m,
-            initial.roll, initial.pitch, initial.yaw, *initial.ground_velocity_ned, *initial.body_rates_rad_s))):
-        raise ValueError('Initial state must be finite with nonnegative runway clearance')
-    config = config if config is not None else FlightConfiguration.from_aircraft(aircraft)
-    if any(rotor_input_number(value, positive=True) is None for value in (config.mass_kg, config.rotor_rpm)):
-        raise ValueError('Flight mass and rotor RPM must be positive')
-    if config.rotor_ct is None or not math.isfinite(config.rotor_ct) or config.rotor_ct < 0:
-        raise ValueError('Prototype rotor CT must be finite and nonnegative')
-    phases = tuple((phase, duration) for (phase, _), duration in zip(FLIGHT_PHASES, config.phase_durations_s, strict=True))
+    phases = tuple((phase, duration) for (phase, _), duration in zip(FLIGHT_PHASES, phase_durations_s, strict=True))
     if any(rotor_input_number(duration, positive=True) is None for _, duration in phases):
         raise ValueError('All phase durations must be positive')
+    total_duration = sum(duration for _, duration in phases)
+    if not math.isfinite(total_duration):
+        raise ValueError('Total simulation duration must be finite')
+    elapsed = 0.0
+    for _, duration in phases:
+        end = elapsed + duration
+        if end <= elapsed or end + timestep_s == end:
+            raise ValueError('The phase durations and timestep must be distinguishable in elapsed simulation time')
+        elapsed = end
+    return phases, total_duration
+
+
+def simulate_flight(aircraft, environment, polar, timestep_s=.1, *, initial=FlightState(), config=None):
+    """Integrate illustrative motion through three phases with a prescribed nacelle schedule."""
+    config = config if config is not None else FlightConfiguration.from_aircraft(aircraft)
+    phases, total_duration = flight_timing(timestep_s, config.phase_durations_s)
+    if len(initial.ground_velocity_ned) != 3 or len(initial.body_rates_rad_s) != 3:
+        raise ValueError('Initial state requires three ground-velocity components and three body rates')
+    if any(rotor_input_number(value) is None for value in (
+            initial.height_agl_m, initial.north_m, initial.east_m,
+            initial.roll, initial.pitch, initial.yaw, *initial.ground_velocity_ned,
+            *initial.body_rates_rad_s)) or initial.height_agl_m < 0:
+        raise ValueError('Initial state must be finite with nonnegative runway clearance')
+    if math.cos(initial.pitch) < .15:
+        raise ValueError('Starting pitch is outside the stable Euler integration range')
+    initial_heading = math.degrees(initial.yaw % math.tau)
+    heading = initial_heading if config.heading_target_deg is None else config.heading_target_deg
+    if rotor_input_number(heading) is None:
+        raise ValueError('Heading target must be finite')
+    config = replace(config, heading_target_deg=heading % 360)
+    if any(rotor_input_number(value, positive=True) is None for value in (config.mass_kg, config.rotor_rpm)):
+        raise ValueError('Flight mass and rotor RPM must be positive')
+    if rotor_input_number(config.rotor_ct) is None or config.rotor_ct < 0:
+        raise ValueError('Prototype rotor CT must be finite and nonnegative')
     rotor = calculate_fixed_ct_proprotor('left', aircraft, environment, ct_override=config.rotor_ct,
                                          rpm_override=config.rotor_rpm)
     blade = xv15_gtrs_blade_inputs(aircraft)
@@ -6621,11 +6729,12 @@ def simulate_flight(aircraft, environment, polar, timestep_s=.1, *, initial=Flig
                 nacelle = start_angle if phase == 'Phase 1' else end_angle
             row, acceleration, angular_accel = flight_loads(
                 state, aircraft, environment, polar, nacelle, config, rotor['value'], blade, geometry, inertias)
-            row.update(phase=phase, phase_time_s=time, simulation_time_s=elapsed + time,
-                       conversion_time_s=time if phase == 'Conversion' else None,
-                       phase2_time_s=time if phase == 'Phase 2' else None)
-            rows.append(row)
             phase_elapsed[phase] = time
+            row.update(phase=phase, phase_time_s=time, simulation_time_s=sum(phase_elapsed.values()),
+                       conversion_time_s=time if phase == 'Conversion' else None,
+                       phase2_time_s=time if phase == 'Phase 2' else None,
+                       nacelle_schedule_status='PRESCRIBED LINEAR COMMAND' if phase == 'Conversion' else 'HELD')
+            rows.append(row)
             if stop_reason or time == duration:
                 break
             step_index += 1
@@ -6646,11 +6755,13 @@ def simulate_flight(aircraft, environment, polar, timestep_s=.1, *, initial=Flig
         elapsed += duration
 
     return dict(frames=tuple(rows), integrated=True, phase_durations=dict(phases), phase_elapsed=phase_elapsed,
+                total_duration_s=total_duration, simulated_duration_s=sum(phase_elapsed.values()),
                 transition_status='STOPPED' if stop_reason else 'COMPLETED', transition_reason=stop_reason,
                 animation_note=FLIGHT_ANIMATION_NOTE,
                 wind_speed_mps=environment.windspeed, wind_from_deg=environment.winddirection,
                 wind_velocity_ned_mps=wind_velocity_ned(environment.windspeed, environment.winddirection),
-                assumptions=(FLIGHT_THRUST_SOURCE, FLIGHT_ATTITUDE_SOURCE, FLIGHT_LOAD_LIMITS))
+                ground_elevation_msl_m=environment.ground_elevation_msl_m,
+                assumptions=(FLIGHT_THRUST_SOURCE, FLIGHT_ATTITUDE_SOURCE, FLIGHT_HEADING_SOURCE, FLIGHT_LOAD_LIMITS))
 
 
 @dataclass(frozen=True)
@@ -6664,10 +6775,17 @@ class RunInput:
     source: str = 'TMPE scenario default'
     status: str = 'DEFAULT'
     reason: str = ''
+    phase: str = 'All phases'
 
     @property
     def option(self):
         return '--' + self.key.replace('_', '-')
+
+    def parse_cli(self, text):
+        try:
+            return self.parse(text)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def scenario_number(text, minimum=None, maximum=None, *, positive=False):
@@ -6693,6 +6811,13 @@ def scenario_temperature(text):
     return temperature
 
 
+def scenario_duration(text):
+    duration = scenario_number(text, positive=True)
+    if duration + .1 == duration:
+        raise ValueError('Duration is too large for the supported integration timestep')
+    return duration
+
+
 def scenario_triplet(text):
     text = text.replace(',', ':')
     parts = text.split(':') if ':' in text else text.split()
@@ -6708,11 +6833,20 @@ def scenario_position(text):
     return position
 
 
-def scenario_attitude(text):
-    attitude = scenario_triplet(text)
-    if math.cos(math.radians(attitude[1])) < .15:
+def scenario_bearing(text):
+    return scenario_number(text, minimum=0, maximum=360)
+
+
+def scenario_pitch(text):
+    pitch = scenario_number(text)
+    if math.cos(math.radians(pitch)) < .15 or not -90 < pitch < 90:
         raise ValueError('Starting pitch is outside the stable Euler integration range')
-    return attitude
+    return pitch
+
+
+def scenario_attitude(text):
+    roll, pitch, heading = scenario_triplet(text)
+    return roll, scenario_pitch(pitch), scenario_bearing(heading)
 
 
 def scenario_flaps(text):
@@ -6723,6 +6857,13 @@ def scenario_flaps(text):
         raise ValueError('Enter 0:0, 20:12.5, 40:25, or 75:47') from exc
 
 
+def scenario_choice(text, choices):
+    value = text.strip().lower()
+    if value not in choices:
+        raise ValueError(f"Choose {' or '.join(choices)}")
+    return value
+
+
 def scenario_inputs(aircraft):
     defaults = FlightConfiguration.from_aircraft(aircraft)
     positive = partial(scenario_number, positive=True)
@@ -6730,15 +6871,21 @@ def scenario_inputs(aircraft):
     weather, initial, controls, timing = 'Weather', 'Initial state', 'Aircraft and controls', 'Timing'
     zero = (0.0, 0.0, 0.0)
     return (
-        RunInput('air_density', 'Air density', 'kg/m³', 1.225, positive, weather),
-        RunInput('temperature', 'Air temperature', '°C', 15.0, scenario_temperature, weather),
+        RunInput('air_density', 'Air density', 'kg/m³', 1.225, positive, weather,
+                 reason='Constant manual density. The default is approximately standard sea-level air.'),
+        RunInput('temperature', 'Air temperature', '°C', 15.0, scenario_temperature, weather,
+                 reason='Sets the speed of sound used in Mach number calculations.'),
         RunInput('wind_speed', 'Wind speed', 'm/s', 0.0, partial(scenario_number, minimum=0), weather),
-        RunInput('wind_from', 'Wind bearing (from, clockwise from north)', '°', 0.0, scenario_number, weather,
-                 reason='Bearing has no effect in calm air'),
-        RunInput('start_position', 'Initial position (north / east / AGL)', 'm', zero, scenario_position, initial),
-        RunInput('start_velocity', 'Initial velocity (north / east / up)', 'm/s', zero, scenario_triplet, initial),
-        RunInput('start_attitude', 'Initial attitude (roll / pitch / heading)', '°', zero, scenario_attitude, initial),
-        RunInput('start_rates', 'Initial body rates (p / q / r)', '°/s', zero, scenario_triplet, initial),
+        RunInput('wind_from', 'Wind bearing (from, clockwise from north)', '°', 0.0, scenario_bearing, weather,
+                 reason='0° north, 90° east, 180° south, 270° west, and 360° north'),
+        RunInput('start_position', 'Initial position (north / east / AGL)', 'm', zero, scenario_position, initial,
+                 phase='Phase 1'),
+        RunInput('start_velocity', 'Initial velocity (north / east / up)', 'm/s', zero, scenario_triplet, initial,
+                 reason='Geographic ground-relative components. Up is positive.', phase='Phase 1'),
+        RunInput('start_attitude', 'Initial attitude (roll / pitch / heading)', '°', zero, scenario_attitude, initial,
+                 reason='Right wing down, nose up, heading clockwise from true north.', phase='Phase 1'),
+        RunInput('start_rates', 'Initial body rates (p / q / r)', '°/s', zero, scenario_triplet, initial,
+                 reason='Rates about the aircraft body roll, pitch and yaw axes.', phase='Phase 1'),
         RunInput('mass_kg', 'Aircraft mass', 'kg', defaults.mass_kg, positive, controls,
                  'mass.xml design gross, converted from lb', 'XML DEFAULT', reason='Held constant through the run'),
         RunInput('rotor_rpm', 'Rotor RPM (both rotors)', 'rpm', defaults.rotor_rpm, positive, controls,
@@ -6746,24 +6893,76 @@ def scenario_inputs(aircraft):
         RunInput('rotor_ct', 'Rotor baseline CT', '1', defaults.rotor_ct, partial(scenario_number, minimum=0), controls,
                  FLIGHT_CT_SOURCE, 'ASSUMED DEFAULT', reason='Prototype axial-thrust reference for speed feedback'),
         RunInput('nacelle_start', 'Phase 1 nacelle angle', '°', defaults.nacelle_start_deg, angle, controls,
-                 'aircraft.xml helicopter configuration', 'XML DEFAULT', reason='Both nacelles held through Phase 1'),
+                 'aircraft.xml helicopter configuration', 'XML DEFAULT',
+                 reason='0° forward and 90° up. Both nacelles held through Phase 1.', phase='Phase 1 / Conversion'),
         RunInput('nacelle_end', 'Phase 2 nacelle angle', '°', defaults.nacelle_end_deg, angle, controls,
-                 reason='Both nacelles ramp linearly to this angle during transition, then hold'),
+                 reason='0° forward and 90° up. Both nacelles ramp to this angle, then hold.',
+                 phase='Conversion / Phase 2'),
         RunInput('transition_flaps', 'Flap / flaperon', '°', (40.0, 25.0), scenario_flaps, controls,
                  reason='Appendix B pairs 0:0, 20:12.5, 40:25, or 75:47, held through all phases'),
-        RunInput('phase1_duration', 'Phase 1 duration', 's', DEFAULT_TAKEOFF_DURATION_S, positive, timing),
-        RunInput('conversion_duration', 'Transition duration', 's', DEFAULT_CONVERSION_DURATION_S, positive, timing),
-        RunInput('phase2_duration', 'Phase 2 duration', 's', DEFAULT_FORWARD_FLIGHT_DURATION_S, positive, timing),
-        RunInput('dt', 'Integration timestep', 's', .1, partial(scenario_number, minimum=.01, maximum=.1), timing),
+        RunInput('phase1_duration', 'Phase 1 duration', 's', DEFAULT_TAKEOFF_DURATION_S, scenario_duration,
+                 timing, reason='Helicopter-mode phase.', phase='Phase 1'),
+        RunInput('conversion_duration', 'Transition duration', 's', DEFAULT_CONVERSION_DURATION_S, scenario_duration,
+                 timing, reason='Nacelle conversion phase.', phase='Conversion'),
+        RunInput('phase2_duration', 'Phase 2 duration', 's', DEFAULT_FORWARD_FLIGHT_DURATION_S, scenario_duration,
+                 timing, reason='Forward-flight phase.', phase='Phase 2'),
+        RunInput('dt', 'Integration timestep', 's', .1, partial(scenario_number, minimum=.01, maximum=.1), timing,
+                 reason='0.01–0.1 s. The final step stops at each phase boundary.'),
+        RunInput('ground_elevation', 'Ground elevation MSL', 'm', 0.0, scenario_number, weather,
+                 reason='Aircraft altitude MSL is ground elevation MSL plus height AGL.'),
+        RunInput('physics_mode', 'Physics mode', '', 'illustrative',
+                 partial(scenario_choice, choices=('illustrative', 'strict')), controls,
+                 reason='Illustrative integrates motion with test controls. Strict reports unavailable loads and uses a prescribed nacelle schedule.'),
+        RunInput('pitch_mode', 'Phase 2 diagnostic pitch method', '', 'user',
+                 partial(scenario_choice, choices=('user', 'nasa-trim')), controls,
+                 reason='Choose user for prescribed pitch or nasa-trim for steady, level conditions within the reference chart.',
+                 phase='Phase 2'),
+        RunInput('aero_polar', 'External aerodynamic polar CSV path', '', None, Path, controls,
+                 reason='Strict Phase 2 diagnostic polar with alpha_deg, cl and cd columns.', phase='Phase 2'),
+        RunInput('rotor_model', 'Rotor baseline model', '', 'fixed-ct',
+                 partial(scenario_choice, choices=('fixed-ct', 'collective')), controls,
+                 reason='Choose fixed-ct or collective for the illustrative axial-thrust baseline.'),
+        RunInput('collective_pitch', 'Blade collective pitch (both rotors)', '°', None, scenario_number, controls,
+                 reason='Required for the collective model and evaluated within its configured bounds.'),
+        RunInput('collective_config', 'Collective model JSON path', '', None, Path, controls,
+                 reason='Collective calibration or an explicitly selected illustrative fixture. The stock model is uncalibrated.'),
     )
 
 
-def ask_run_choice(prompt, *, default):
+SCENARIO_COMPONENTS = {
+    'start_position': (
+        ('Initial north position', scenario_number, 'Geographic offset north of the runway origin.'),
+        ('Initial east position', scenario_number, 'Geographic offset east of the runway origin.'),
+        ('Initial height AGL', partial(scenario_number, minimum=0), 'Height above the runway.'),
+    ),
+    'start_attitude': (
+        ('Initial roll', scenario_number, 'Longitudinal-axis rotation. Positive lowers the right wing. Negative raises it.'),
+        ('Initial pitch', scenario_pitch, 'Positive is nose-up.'),
+        ('Initial heading', scenario_bearing, 'Clockwise from geographic north. 360° equals 0°.'),
+    ),
+    'start_velocity': (
+        ('Initial north ground velocity', scenario_number, 'Positive is northward.'),
+        ('Initial east ground velocity', scenario_number, 'Positive is eastward.'),
+        ('Initial vertical ground velocity', scenario_number, 'Positive is upward.'),
+    ),
+}
+SCENARIO_TIMING_KEYS = ('phase1_duration', 'conversion_duration', 'phase2_duration')
+SCENARIO_ADVANCED_KEYS = ('physics_mode', 'start_position', 'start_velocity', 'start_rates', 'mass_kg', 'rotor_rpm',
+                          'nacelle_start', 'nacelle_end', 'transition_flaps', 'rotor_model', 'rotor_ct',
+                          'collective_pitch', 'collective_config', 'pitch_mode', 'aero_polar')
+SCENARIO_NEW_KEYS = ('ground_elevation', 'physics_mode', 'pitch_mode', 'aero_polar',
+                     'rotor_model', 'collective_pitch', 'collective_config')
+INTERACTIVE_SCENARIO = 'Interactive scenario review'
+
+
+def ask_run_choice(prompt, *, default, eof_default=True):
     while True:
         try:
             answer = input(f'{prompt} ').strip().lower()
         except EOFError:
-            return default
+            if eof_default:
+                return default
+            raise
         if not answer:
             return default
         if answer in ('y', 'yes', 'n', 'no'):
@@ -6771,81 +6970,369 @@ def ask_run_choice(prompt, *, default):
         print('Enter Y or N.')
 
 
-def read_run_input(setting, current):
-    display = ':'.join(f'{value:.12g}' for value in current) if isinstance(current, tuple) else (
-        f'{current:.12g}' if current is not None else 'required')
+def select_simulation_mode():
+    print('\nTMPE — TILTROTOR MODELING PHYSICS ENGINE')
+    print('\nSELECT SIMULATION MODE')
+    print('[1] Custom simulation scenario\n[2] Preprogrammed mathematical test\n[3] NASA trim benchmark\n[4] Exit')
+    choices = {'1': 'custom', '2': 'test', '3': 'benchmark', '4': None}
+    try:
+        while True:
+            answer = input('Simulation mode [1] ').strip() or '1'
+            if answer in choices:
+                return choices[answer]
+            print('Choose 1, 2, 3 or 4.')
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+
+def read_run_input(setting, current, *, legacy=False):
+    if isinstance(current, tuple):
+        display = ':'.join(f'{value:.12g}' for value in current)
+    elif isinstance(current, (int, float)):
+        display = f'{current:.12g}'
+    else:
+        display = str(current) if current is not None else 'none'
+    unit = f' ({setting.units})' if setting.units else ''
+    if setting.reason and not legacy:
+        print(setting.reason)
     while True:
         try:
-            answer = input(f'{setting.label} ({setting.units}) [{display}] ').strip()
+            answer = input(f'{setting.label}{unit} [{display}] ').strip()
         except EOFError:
-            return None
+            if legacy:
+                return None
+            raise
         if not answer:
             return None
+        if answer.lower() == 'default' and not legacy:
+            return setting.default, None
         try:
-            return setting.parse(answer)
+            return setting.parse(answer), INTERACTIVE_SCENARIO
         except ValueError as exc:
             print(f'{exc}. Try again or press Enter to keep the current value.')
 
 
-def describe_scenario(settings, values, supplied):
+def validate_scenario(values, supplied):
+    strict = values['physics_mode'] == 'strict'
+    collective = values['rotor_model'] == 'collective'
+    if not math.isfinite(values['ground_elevation'] + values['start_position'][2]):
+        raise ValueError('Ground elevation plus initial height must give a finite aircraft altitude MSL')
+    flight_timing(values['dt'], tuple(values[key] for key in SCENARIO_TIMING_KEYS))
+    if values['pitch_mode'] == 'nasa-trim':
+        if not strict:
+            raise ValueError('NASA trim pitch requires strict physics mode')
+        if values['start_attitude'][1] != 0:
+            raise ValueError('NASA trim pitch requires the default initial pitch in --start-attitude')
+    if strict and any(key in supplied for key in ('rotor_model', 'rotor_ct', 'collective_pitch', 'collective_config')):
+        raise ValueError('A prototype rotor model, rotor CT and collective inputs require illustrative physics mode')
+    if values['aero_polar'] is not None:
+        if not strict:
+            raise ValueError('An external aerodynamic polar requires strict physics mode')
+        if 'transition_flaps' in supplied:
+            raise ValueError('An external aerodynamic polar replaces the flap-indexed aerodynamic tables. Leave flap / flaperon at its default.')
+        try:
+            TransitionPolar.load(values['aero_polar'])
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'External aerodynamic polar is unavailable. {exc}') from exc
+    if collective:
+        if 'rotor_ct' in supplied:
+            raise ValueError('The collective model calculates its baseline CT. Leave fixed rotor CT at its default.')
+        if values['collective_pitch'] is None:
+            raise ValueError('The collective rotor model requires blade collective pitch')
+        coefficient = LinearCollectiveModel.load(values['collective_config']).evaluate(
+            values['collective_pitch'], allow_illustrative=True)
+        if coefficient['value'] is None:
+            raise ValueError(f"Collective model unavailable for this scenario. {coefficient['reason']}")
+    elif values['collective_pitch'] is not None or values['collective_config'] is not None:
+        raise ValueError('Blade collective pitch and collective configuration require the collective rotor model')
+
+
+def scenario_component(setting, index):
+    label, parse, reason = SCENARIO_COMPONENTS[setting.key][index]
+    return replace(setting, key=f'{setting.key}.{index}', label=label, default=setting.default[index],
+                   parse=parse, reason=reason)
+
+
+def scenario_input_record(setting, value, source, status=None):
+    validation = status if status in ('UNAVAILABLE', 'UNSELECTED') else 'VALID'
+    return dict(parameter=setting.label, group=setting.group, units=setting.units, value=value,
+                default_value=setting.default, source=source or setting.source,
+                status=status or ('USER-SUPPLIED' if source else setting.status),
+                applicable_phase=setting.phase, validation_status=validation, reason=setting.reason)
+
+
+def describe_scenario(settings, values, supplied, *, mode='custom', legacy=False):
     rows = []
+    strict = values['physics_mode'] == 'strict'
+    collective = values['rotor_model'] == 'collective'
+    trim_pitch = strict and values['pitch_mode'] == 'nasa-trim'
     for setting in settings:
         source = supplied.get(setting.key)
-        status = 'USER-SUPPLIED' if source else setting.status
-        if source and setting.key == 'rotor_ct':
-            status += ' / ASSUMED'
-        rows.append(dict(parameter=setting.label, group=setting.group, units=setting.units,
-                         value=values[setting.key], source=source or setting.source,
-                         status=status, reason=setting.reason))
+        value = values[setting.key]
+        if setting.key in SCENARIO_COMPONENTS and not legacy:
+            for index, component_value in enumerate(value):
+                component = scenario_component(setting, index)
+                if trim_pitch and setting.key == 'start_attitude' and index == 1:
+                    component = replace(component, phase='Phase 1 / Conversion',
+                                        reason='Held initially and during conversion. The steady-trim lookup applies in Phase 2.')
+                rows.append(scenario_input_record(component, component_value, supplied.get(component.key, source)))
+            continue
+        status = 'USER-SUPPLIED / ASSUMED' if source and setting.key == 'rotor_ct' else None
+        if strict and setting.key == 'rotor_model':
+            value, source, status = 'unsupported', 'TMPE strict physics safeguards', 'UNAVAILABLE'
+        elif (strict or collective) and setting.key == 'rotor_ct':
+            value, status = None, 'UNAVAILABLE' if strict else 'CALCULATED SEPARATELY'
+        elif setting.key == 'transition_flaps' and values['aero_polar'] is not None and source is None:
+            value, status = None, 'UNSELECTED'
+            setting = replace(setting, reason='The external polar supplies the coefficients for this audit.')
+        elif setting.key == 'collective_config' and collective and value is None:
+            value, status = DATA_DIR / 'collective_model.json', 'DEFAULT'
+        elif setting.key in ('aero_polar', 'collective_config', 'collective_pitch') and value is None:
+            status = 'UNSELECTED'
+        elif setting.key == 'pitch_mode' and not strict:
+            status = 'ILLUSTRATIVE / INITIAL ATTITUDE'
+        rows.append(scenario_input_record(setting, value, source, status))
     rows.extend((
-        dict(parameter='Pitch and body-rate response', group='Aircraft and controls',
-             value='Integrated from moments', units='', status='ASSUMED', source=FLIGHT_ATTITUDE_SOURCE,
-             reason='The test controller targets level roll, north heading, and climb-rate-dependent pitch'),
-        dict(parameter='Rotor H/Y operating inputs', group='Aircraft and controls',
-             value='Equation inputs with software defaults', units='', status='ASSUMED',
-             source='NASA CR-166536 Appendix A and TMPE software defaults',
-             reason='Unavailable blade harmonics, cyclic, flapping and H inflow coefficient C1R/L use test values'),
-        dict(parameter='CG and hub geometry', group='Aircraft and controls',
-             value='Fixed centerline CG', units='', status='ASSUMED', source=FLIGHT_HUB_SOURCE,
-             reason='The 13,000 lb reference geometry and inertia remain in use at edited masses'),
+        dict(parameter='Simulation mode', group='Scenario', value=mode, units='', default_value='custom',
+             source='TMPE entry point', status='SELECTED', applicable_phase='All phases', validation_status='VALID'),
+        dict(parameter='Initial altitude MSL', group='Initial state', units='m',
+             value=values['ground_elevation'] + values['start_position'][2], default_value=0.0,
+             status='CALCULATED', source='Ground elevation MSL plus initial height AGL',
+             applicable_phase='Phase 1', validation_status='CALCULATED'),
     ))
+    if strict:
+        rows.append(dict(parameter='Strict trajectory support', group='Aircraft and controls', units='', value=None,
+                         status='UNAVAILABLE', source='TMPE strict physics safeguards', applicable_phase='All phases',
+                         validation_status='UNAVAILABLE',
+                         reason='Unsupported dynamics remain blocked. Nacelle conversion is a prescribed schedule.'))
+    else:
+        rows.extend((
+            dict(parameter='Pitch and body-rate response', group='Aircraft and controls',
+                 value='Integrated from moments', units='', status='ASSUMED', source=FLIGHT_ATTITUDE_SOURCE,
+                 applicable_phase='All phases', validation_status='ILLUSTRATIVE',
+                 reason='The test controller targets level roll, the initial heading, and climb-rate-dependent pitch'),
+            dict(parameter='Rotor H/Y operating inputs', group='Aircraft and controls',
+                 value='Equation inputs with software defaults', units='', status='ASSUMED',
+                 source='NASA CR-166536 Appendix A and TMPE software defaults',
+                 applicable_phase='All phases', validation_status='ILLUSTRATIVE',
+                 reason='Unavailable blade harmonics, cyclic, flapping and H inflow coefficient C1R/L use test values'),
+            dict(parameter='CG and hub geometry', group='Aircraft and controls',
+                 value='Fixed centerline CG', units='', status='ASSUMED', source=FLIGHT_HUB_SOURCE,
+                 applicable_phase='All phases', validation_status='ILLUSTRATIVE',
+                 reason='The 13,000 lb reference geometry and inertia remain in use at edited masses'),
+        ))
     return tuple(rows)
 
 
-def reviewed_scenario(settings, args, print_scenario):
+def edit_run_setting(setting, values, supplied, *, component_index=None, legacy=False):
+    key = setting.key
+    component = scenario_component(setting, component_index) if component_index is not None else setting
+    current = values[key] if component_index is None else values[key][component_index]
+    entered = read_run_input(component, current, legacy=legacy)
+    if entered is None:
+        return
+    value, source = entered
+    if source is not None or (component_index is not None and key in supplied):
+        supplied[component.key] = source
+    else:
+        supplied.pop(component.key, None)
+    if component_index is None:
+        values[key] = value
+    else:
+        components = list(values[key])
+        components[component_index] = value
+        values[key] = tuple(components)
+
+
+def prompt_custom_scenario(settings, values, supplied):
+    print('\nPress Enter to keep the displayed value. Type default to restore an individual setting.')
+    print('These are software-test conditions. Ground velocity uses geographic axes. Air-relative velocity subtracts wind.')
+    print('\nENVIRONMENTAL CONDITIONS')
+    for key in ('wind_speed', 'wind_from', 'air_density', 'temperature', 'ground_elevation'):
+        edit_run_setting(settings[key], values, supplied)
+    print('\nINITIAL AIRCRAFT CONDITIONS')
+    edit_run_setting(settings['start_position'], values, supplied, component_index=2)
+    for index in range(3):
+        edit_run_setting(settings['start_attitude'], values, supplied, component_index=index)
+    print('\nSIMULATION TIMING')
+    for key in (*SCENARIO_TIMING_KEYS, 'dt'):
+        edit_run_setting(settings[key], values, supplied)
+
+    if not ask_run_choice('Customize advanced settings? [y/N]', default=False, eof_default=False):
+        return
+    print('\nADVANCED SETTINGS')
+    for key in SCENARIO_ADVANCED_KEYS:
+        strict = values['physics_mode'] == 'strict'
+        collective = values['rotor_model'] == 'collective'
+        if key not in supplied:
+            if key in ('pitch_mode', 'aero_polar') and not strict:
+                continue
+            if key in ('rotor_model', 'rotor_ct', 'collective_pitch', 'collective_config') and strict:
+                continue
+            if (key == 'rotor_ct' and collective) or (key in ('collective_pitch', 'collective_config') and not collective):
+                continue
+        if key in ('start_position', 'start_velocity'):
+            for index in range(2 if key == 'start_position' else 3):
+                edit_run_setting(settings[key], values, supplied, component_index=index)
+        else:
+            edit_run_setting(settings[key], values, supplied)
+
+
+def reviewed_scenario(settings, args, print_scenario, *, mode='custom', legacy=False):
     values = {setting.key: setting.default for setting in settings}
     supplied = {}
     for setting in settings:
-        value = getattr(args, setting.key)
+        value = getattr(args, setting.key, None)
         if value is not None:
             values[setting.key], supplied[setting.key] = value, setting.option
-    timing_keys = ('phase1_duration', 'conversion_duration', 'phase2_duration')
+    if mode == 'test' and supplied:
+        raise ValueError('Use custom mode to override the preprogrammed mathematical test inputs')
+    settings_by_key = {setting.key: setting for setting in settings}
+    show = args.animate if args.animate is not None else True
 
-    def preview():
-        inputs = describe_scenario(settings, values, supplied)
-        phases = dict(zip((phase for phase, _ in FLIGHT_PHASES), (values[key] for key in timing_keys)))
+    def preview(*, with_playback=True):
+        inputs = describe_scenario(settings, values, supplied, mode=mode, legacy=legacy)
+        if with_playback:
+            decision_source = ('--animate' if show else '--no-animate') if args.animate is not None else (
+                'Non-interactive default' if args.non_interactive else 'Animation prompt [Y/n]')
+            inputs += (dict(parameter='Show animation', group='Playback', units='', value='Yes' if show else 'No',
+                            default_value='Yes', source=decision_source, status='SELECTED',
+                            applicable_phase='All phases', validation_status='VALID',
+                            reason='CSV reports are saved independently of playback'),)
+        phases = dict(zip((phase for phase, _ in FLIGHT_PHASES), (values[key] for key in SCENARIO_TIMING_KEYS)))
         print_scenario(inputs, phases)
         return inputs
 
-    inputs = preview()
-    show = args.animate
-    if show is None:
-        show = True if args.non_interactive else ask_run_choice(
-            'Show the animation after the simulation? [Y/n]', default=True)
-    if not args.non_interactive and ask_run_choice('Edit run inputs? [y/N]', default=False):
-        print('Press Enter to keep the displayed value. For flap / flaperon use 0:0, 20:12.5, 40:25, or 75:47.')
-        for setting in settings:
-            value = read_run_input(setting, values[setting.key])
-            if value is not None:
-                values[setting.key], supplied[setting.key] = value, 'Interactive scenario review'
+    if args.non_interactive or legacy or mode == 'test':
+        if legacy and not args.non_interactive and mode == 'custom':
+            preview(with_playback=False)
+            if args.animate is None:
+                show = ask_run_choice('Show the animation after the simulation? [Y/n]', default=True)
+            if ask_run_choice('Edit run inputs? [y/N]', default=False):
+                print('Press Enter to keep the displayed value. For flap / flaperon use 0:0, 20:12.5, 40:25, or 75:47.')
+                for setting in settings:
+                    if setting.key not in SCENARIO_NEW_KEYS:
+                        edit_run_setting(setting, values, supplied, legacy=True)
+        elif not args.non_interactive and args.animate is None:
+            show = ask_run_choice('Show the animation after the simulation? [Y/n]', default=True)
+        validate_scenario(values, supplied)
         inputs = preview()
+    else:
+        try:
+            prompt_custom_scenario(settings_by_key, values, supplied)
+            if args.animate is None:
+                show = ask_run_choice('Show the animation after the simulation? [Y/n]', default=True,
+                                      eof_default=False)
+            while True:
+                inputs = preview()
+                print('\n[1] Confirm scenario  [2] Edit scenario  [3] Restore defaults  [4] Cancel')
+                decision = input('Scenario action [1] ').strip() or '1'
+                if decision == '1':
+                    try:
+                        validate_scenario(values, supplied)
+                    except ValueError as exc:
+                        print(f'Scenario needs an edit. {exc}')
+                    else:
+                        break
+                elif decision == '2':
+                    prompt_custom_scenario(settings_by_key, values, supplied)
+                elif decision == '3':
+                    values = {setting.key: setting.default for setting in settings}
+                    supplied.clear()
+                    show = args.animate if args.animate is not None else True
+                    print('Scenario defaults restored.')
+                elif decision == '4':
+                    return None
+                else:
+                    print('Choose 1, 2, 3 or 4.')
+        except (EOFError, KeyboardInterrupt):
+            return None
 
-    decision_source = ('--animate' if show else '--no-animate') if args.animate is not None else (
-        'Non-interactive default' if args.non_interactive else 'Animation prompt [Y/n]')
-    inputs += (dict(parameter='Show animation', group='Playback', units='', value='Yes' if show else 'No',
-                    source=decision_source, status='SELECTED',
-                    reason='CSV reports are saved independently of playback'),)
-    return values, supplied, inputs, show, tuple(values[key] for key in timing_keys)
+    return values, supplied, inputs, show, tuple(values[key] for key in SCENARIO_TIMING_KEYS)
+
+
+STRICT_SCENARIO_LIMIT = ('Strict load audit. Phase 1 and Phase 2 cannot advance without complete loads. '
+                         'Conversion follows a prescribed nacelle schedule with the initial aircraft state held.')
+
+
+def simulate_strict_scenario(aircraft, environment, polar, initial, config, timestep_s, *, pitch_mode):
+    """Audit a supplied state using the existing strict transition model."""
+    phases, total_duration = flight_timing(timestep_s, config.phase_durations_s)
+    if any(rotor_input_number(value, positive=True) is None for value in (config.mass_kg, config.rotor_rpm)):
+        raise ValueError('Flight mass and rotor RPM must be positive')
+    start_angle = validate_transition_angle(config.nacelle_start_deg)
+    end_angle = validate_transition_angle(config.nacelle_end_deg)
+    aircraft = copy(aircraft)
+    aircraft.diagnostics = {name: dict(record) for name, record in aircraft.diagnostics.items()}
+    aircraft.design_gross = config.mass_kg / LB_TO_KG
+    aircraft.hover_rotor_rpm = config.rotor_rpm
+    aircraft.scenario_rotor_rpm_source = None if config.rpm_source == FLIGHT_RPM_SOURCE else config.rpm_source
+    aircraft.nacelle_angle_deg = start_angle
+    phase1, conversion, phase2 = (duration for _, duration in phases)
+    takeoff = simulate_takeoff(aircraft, environment, phase1, timestep_s)
+    blocker = takeoff['motion']['reason']
+    if takeoff['motion']['status'] == 'UNAVAILABLE':
+        blocker = '. '.join(takeoff[side]['reason'] for side in ('left', 'right'))
+    roll, pitch, heading = map(math.degrees, (initial.roll, initial.pitch, initial.yaw))
+    heading %= 360
+    north, east, down = initial.ground_velocity_ned
+    cosine, sine = math.cos(initial.yaw), math.sin(initial.yaw)
+    forward, right = cosine * north + sine * east, -sine * north + cosine * east
+    handoff = replace(initialize_transition(takeoff), heading_deg=heading, roll_attitude_deg=roll,
+                      pitch_attitude_deg=pitch, height_agl_m=initial.height_agl_m, vertical_velocity_mps=-down,
+                      forward_velocity_mps=forward, lateral_velocity_mps=right,
+                      forward_distance_m=cosine * initial.north_m + sine * initial.east_m,
+                      lateral_distance_m=-sine * initial.north_m + cosine * initial.east_m,
+                      body_rates_rad_s=initial.body_rates_rad_s)
+    takeoff['animation_frames'] = (dict(
+        animation_state_fields(handoff), phase='Phase 1', left=takeoff['left'], right=takeoff['right'],
+        balance=takeoff['balance'], rotor_model=takeoff['rotor_model'], trajectory_status='NOT ADVANCED',
+        first_physics_blocker=blocker, aero_status='UNAVAILABLE', aero_reason=blocker,
+    ),)
+
+    result = simulate_transition(
+        takeoff, aircraft, environment, polar, phase2, timestep_s,
+        (end_angle, end_angle), handoff_state=handoff, conversion_duration_s=conversion,
+        heading_deg=heading, roll_attitude_deg=roll, initial_body_rates_rad_s=initial.body_rates_rad_s,
+        prescribed_start_height_m=initial.height_agl_m, initial_velocity_mps=(forward, right, -down),
+        pitch_mode=pitch_mode, pitch_attitude_deg=pitch if pitch_mode == 'user' else None,
+        force_demonstration=False, hy_mode='equation', capture_animation=True,
+    )
+    trace = build_animation_trace(environment, takeoff, result, phase1_duration=phase1, phase2_duration=phase2)
+    requested_starts = {'Phase 1': 0.0, 'Conversion': phase1, 'Phase 2': phase1 + conversion}
+    wind = trace['wind_velocity_ned_mps']
+    air = tuple(component - wind_component for component, wind_component in zip(initial.ground_velocity_ned, wind))
+    for row in trace['frames']:
+        phase = row['phase']
+        phase_time = row.get('phase2_time_s') if phase == 'Phase 2' else row.get('conversion_time_s')
+        row.update(
+            transition_environment_audit(environment),
+            physics_mode='strict', phase_time_s=0.0 if phase_time is None else phase_time,
+            requested_phase_start_time_s=requested_starts[phase],
+            nacelle_schedule_status='PRESCRIBED LINEAR COMMAND' if phase == 'Conversion' else 'HELD',
+            north_distance_m=initial.north_m, east_distance_m=initial.east_m,
+            north_velocity_mps=north, east_velocity_mps=east, down_velocity_mps=down,
+            ground_elevation_msl_m=environment.ground_elevation_msl_m,
+            altitude_msl_m=environment.altitude_msl_m(initial.height_agl_m),
+            wind_north_mps=wind[0], wind_east_mps=wind[1], wind_down_mps=wind[2],
+            air_north_mps=air[0], air_east_mps=air[1], air_down_mps=air[2],
+            spatial_airspeed_mps=math.hypot(*air), mass_kg=config.mass_kg,
+            weight_source='Scenario mass × standard gravity',
+        )
+        if phase == 'Phase 1':
+            flow = calculate_aoa(initial, environment, aircraft.wing_incidence_deg)
+            row.update(airspeed_mps=flow['speed'], mach=flow['speed'] / speed_of_sound_mps(environment.temperature),
+                       body_u_mps=flow['body'][0], body_v_mps=flow['body'][1], body_w_mps=flow['body'][2],
+                       geometric_wing_aoa_deg=None if flow['alpha'] is None else math.degrees(flow['alpha']),
+                       geometric_wing_aoa_status=flow['status'],
+                       level_to_body=transition_body_rotation(handoff), aircraft_weight_n=config.mass_kg * G)
+    phase_elapsed = trace['phase_elapsed']
+    trace.update(transition_status='BLOCKED', transition_reason=f'Phase 1: {blocker} | Phase 2: {result["reason"]}',
+                 total_duration_s=total_duration, simulated_duration_s=sum(phase_elapsed.values()),
+                 aircraft_motion_duration_s=phase_elapsed['Phase 1'] + phase_elapsed['Phase 2'],
+                 ground_elevation_msl_m=environment.ground_elevation_msl_m,
+                 physics_mode='strict', assumptions=(STRICT_SCENARIO_LIMIT,), animation_note=STRICT_SCENARIO_LIMIT)
+    return trace
 
 
 def main(argv=None):
@@ -6853,7 +7340,7 @@ def main(argv=None):
     aircraft = Aircraft()
     settings = scenario_inputs(aircraft)
     for setting in settings:
-        parser.add_argument(setting.option, type=setting.parse,
+        parser.add_argument(setting.option, type=setting.parse_cli,
                             help=f'{setting.label} ({setting.units})' + (f'. {setting.reason}' if setting.reason else ''))
     parser.add_argument('--non-interactive', action='store_true',
                         help='accept the displayed scenario and default animation choice without prompts')
@@ -6866,51 +7353,125 @@ def main(argv=None):
                         help='parent directory for unique run folders (default output)')
     parser.add_argument('--transition-audit', type=Path, help='optional additional path for the complete step audit')
     parser.add_argument('--animation-export', type=Path, help='optional HTML or GIF animation export path')
+    parser.add_argument('--plots', choices=('coefficients', 'history', 'all'), help='save PNG plots in the run folder')
     standalone = parser.add_mutually_exclusive_group()
+    standalone.add_argument('--mode', choices=('custom', 'test', 'benchmark'),
+                            help='choose the scenario editor, fixed mathematical test, or NASA benchmark')
     standalone.add_argument('--check-nasa-wing-lookup', action='store_true', help='check an exact NASA CL/CD table point')
     standalone.add_argument('--trim-benchmark', action='store_true', help='run the isolated NASA steady-trim comparison')
     args = parser.parse_args(argv)
     if args.check_nasa_wing_lookup:
         return check_nasa_wing_lookup()
-    if args.trim_benchmark:
+    mode = 'benchmark' if args.trim_benchmark else args.mode
+    legacy = mode is None and not sys.stdin.isatty() and not args.non_interactive
+    if mode is None:
+        mode = 'custom' if legacy or args.non_interactive else select_simulation_mode()
+    if mode is None:
+        print('Simulation cancelled.')
+        return 0
+    if mode in ('test', 'benchmark'):
+        overrides = [setting.option for setting in settings if getattr(args, setting.key) is not None]
+        if overrides:
+            parser.error(f'{mode} mode uses reference inputs. Choose custom mode to set {", ".join(overrides)}')
+    if mode == 'benchmark':
         return XV15_TRIM_BENCHMARK['report_xv15_trim_benchmark'](
             aircraft, XV15RotorInputs, XV15RotorOperatingPoint, XV15InPlaneState, calculate_xv15_rotor_flow,
             XV15_LATERAL_MAST_TILT_DEG, XV15_MAST_TILT_SOURCE,
             blade_inputs=xv15_gtrs_blade_inputs(aircraft), use_report_geometry=True)
 
     report = runpy.run_path(str(PROJECT_DIR / 'tmpe_run_report.py'))
-    values, supplied, inputs, show, durations = reviewed_scenario(settings, args, report['print_scenario'])
+    try:
+        reviewed = reviewed_scenario(settings, args, report['print_scenario'], mode=mode, legacy=legacy)
+    except (ValueError, OSError, OverflowError) as exc:
+        parser.error(str(exc))
+    if reviewed is None:
+        print('Simulation cancelled.')
+        return 0
+    values, supplied, inputs, show, durations = reviewed
     north, east, height = values['start_position']
     vn, ve, up = values['start_velocity']
-    roll, pitch, heading = map(math.radians, values['start_attitude'])
+    roll_deg, pitch_deg, heading_deg = values['start_attitude']
+    roll, pitch, heading = map(math.radians, (roll_deg, pitch_deg, heading_deg % 360))
     initial = FlightState(north_m=north, east_m=east, height_agl_m=height, ground_velocity_ned=(vn, ve, -up),
                           roll=roll, pitch=pitch, yaw=heading,
                           body_rates_rad_s=tuple(map(math.radians, values['start_rates'])))
-    config = FlightConfiguration(values['mass_kg'], values['rotor_rpm'], values['rotor_ct'],
-                                 values['nacelle_start'], values['nacelle_end'], durations,
-                                 supplied.get('rotor_rpm', FLIGHT_RPM_SOURCE), supplied.get('rotor_ct', FLIGHT_CT_SOURCE))
     try:
         environment = Environment(windspeed=values['wind_speed'], winddirection=values['wind_from'],
                                   air_density=values['air_density'], temperature=values['temperature'],
-                                  input_statuses={'air_density': 'USER-SUPPLIED' if 'air_density' in supplied else 'DEFAULT'})
-        polar = XV15WingPylonPolar.load(values['transition_flaps'])
+                                  ground_elevation_msl_m=values['ground_elevation'],
+                                  input_statuses={environment_key: 'USER-SUPPLIED' if setting_key in supplied else 'DEFAULT'
+                                                  for environment_key, setting_key in (
+                                                      ('air_density', 'air_density'), ('temperature', 'temperature'),
+                                                      ('windspeed', 'wind_speed'), ('winddirection', 'wind_from'),
+                                                      ('ground_elevation_msl_m', 'ground_elevation'))})
+        strict = values['physics_mode'] == 'strict'
+        ct, ct_source = values['rotor_ct'], supplied.get('rotor_ct', FLIGHT_CT_SOURCE)
+        ct_status, ct_reason = 'ASSUMED', ''
+        if not strict and values['rotor_model'] == 'collective':
+            model = LinearCollectiveModel.load(values['collective_config'])
+            coefficient = model.evaluate(values['collective_pitch'], allow_illustrative=True)
+            ct_status = 'CALCULATED / ' + coefficient['calibration_status']
+            ct, ct_source, ct_reason = coefficient['value'], coefficient['source'], coefficient['reason']
+            inputs += (dict(parameter='Effective baseline CT', group='Aircraft and controls', value=ct, units='1',
+                            source=f'{ct_source} ({coefficient["configuration_source"]})', status=ct_status,
+                            reason=ct_reason, applicable_phase='All phases', validation_status='VALID',
+                            default_value=values['rotor_ct']),
+                       dict(parameter='Collective model configuration contents', group='Aircraft and controls',
+                            value=json.dumps(model.parameters, sort_keys=True), units='', status='USER-SUPPLIED',
+                            source=coefficient['configuration_source'], applicable_phase='All phases', validation_status='VALID'))
+        config = FlightConfiguration(values['mass_kg'], values['rotor_rpm'], ct,
+                                     values['nacelle_start'], values['nacelle_end'], durations,
+                                     supplied.get('rotor_rpm', FLIGHT_RPM_SOURCE), ct_source,
+                                     ct_status=ct_status, ct_reason=ct_reason)
+        if values['aero_polar'] is not None:
+            polar = TransitionPolar.load(values['aero_polar'])
+            inputs += (dict(parameter='External wing polar data', group='Aircraft and controls', value=json.dumps(polar.rows),
+                            units='° / 1 / 1', source=polar.source, status=polar.status,
+                            reason='Rows contain geometric wing AoA, CL and CD', applicable_phase='Phase 2',
+                            validation_status='VALID'),)
+        else:
+            polar = XV15WingPylonPolar.load(values['transition_flaps'])
         print('\nRunning the reviewed scenario...', flush=True)
-        trace = simulate_flight(aircraft, environment, polar, values['dt'], initial=initial, config=config)
+        if strict:
+            trace = simulate_strict_scenario(aircraft, environment, polar, initial, config, values['dt'],
+                                             pitch_mode=values['pitch_mode'])
+        else:
+            trace = simulate_flight(aircraft, environment, polar, values['dt'], initial=initial, config=config)
+        trace.update(scenario_mode=mode, physics_mode=values['physics_mode'])
+        for row in trace['frames']:
+            row.update(scenario_mode=mode, physics_mode=values['physics_mode'])
+            row.setdefault('rotor_model', values['rotor_model'])
+            row.setdefault('weight_source', 'Calculated from scenario mass and standard gravity')
     except (ValueError, OSError, OverflowError) as exc:
         parser.error(str(exc))
     report['report_flight'](trace, inputs)
     write_run_records = runpy.run_path(str(PROJECT_DIR / 'tmpe_run_records.py'))['write_run_records']
     try:
         run_dir = write_run_records(trace, inputs, args.output_dir, audit_copy=args.transition_audit)
+        stage2_result = dict(rows=[dict(row, run_id=run_dir.name, sample_index=index)
+                                   for index, row in enumerate(trace['frames']) if row['phase'] == 'Phase 2'],
+                             status=trace['transition_status'], reason=trace['transition_reason'])
+        checkpoints = report['closest_checkpoints'](stage2_result['rows'], 'Phase 2') if stage2_result['rows'] else ()
+        report_transition_csvs(stage2_result, checkpoints, None, report_dir=run_dir)
     except OSError as exc:
         print(f'Run reports could not be saved — {exc}', file=sys.stderr)
         return 1
     print(f'Run reports saved — {run_dir.resolve()}')
-    if trace['transition_status'] != 'COMPLETED':
-        return 1
+    if args.plots:
+        try:
+            write_plots = runpy.run_path(str(PROJECT_DIR / 'tmpe_plots.py'))['write_plots']
+            for path in write_plots(args.plots, run_dir, read_tables=XV15WingPylonPolar.read_tables, trace=trace):
+                print(f'Plot saved — {path}')
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            print(f'Plots unavailable — {exc}')
+    exit_code = int(trace['transition_status'] != 'COMPLETED')
+    if exit_code and args.non_interactive and args.animate is None:
+        if args.animation_export is None:
+            return exit_code
+        show = False
     if not show and args.animation_export is None:
         print('Animation declined.')
-        return 0
+        return exit_code
 
     print('Starting animation.' if show else 'Saving the requested animation export.', flush=True)
     sys.path.insert(0, str(PROJECT_DIR))
@@ -6922,7 +7483,7 @@ def main(argv=None):
         print(f'Animation unavailable — {exc}')
     finally:
         sys.path.pop(0)
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

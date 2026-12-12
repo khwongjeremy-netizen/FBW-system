@@ -3,7 +3,7 @@
 from bisect import bisect_right
 from dataclasses import asdict
 import json
-from math import cos, hypot, isfinite, nan, radians, sin
+from math import cos, hypot, radians, sin
 from os import environ
 from pathlib import Path
 import sys
@@ -13,7 +13,7 @@ from time import monotonic
 
 from tmpe_animation_forces import (
     AMBER, CYAN, GRID, MUTED, PANEL, PRESCRIBED, WHITE,
-    _rotor_in_plane, draw_rotor_inset, draw_wind, force_readouts, rotor_force_scale,
+    _rotor_in_plane, draw_rotor_inset, draw_wind, finite, force_readouts, rotor_force_scale,
 )
 
 
@@ -60,7 +60,7 @@ class PlaybackTimeline:
 
 
 def quantity(value, unit, digits=1):
-    if value is None:
+    if not finite(value):
         return 'unavailable'
     magnitude = f'{value:,.{digits}f}'
     if abs(value) >= 1e5 or (value and round(value, digits) == 0):
@@ -74,16 +74,19 @@ def compact(text, width):
 
 def trajectory_style(frame):
     if frame.get('integrated'):
-        return 'assumed' if 'ASSUMED' in frame.get('trajectory_status', '') else 'calculated'
+        return 'assumed' if 'ASSUMED' in (frame.get('trajectory_status') or '') else 'calculated'
     if frame['phase'] == 'Conversion':
-        return 'prescribed'
+        return 'unavailable' if frame.get('conversion_status') == 'BLOCKED' else 'prescribed'
     if frame['phase'] == 'Phase 1':
-        if not frame.get('motion', {}).get('advanced'):
+        motion = frame.get('motion', {})
+        if not motion.get('advanced') and motion.get('status') != 'CALCULATED':
             return 'unavailable'
-        if 'ILLUSTRATIVE' in frame.get('trajectory_status', ''):
+        if 'ILLUSTRATIVE' in (frame.get('trajectory_status') or ''):
             return 'illustrative'
         return 'calculated'
-    mode = frame.get('phase2_motion_mode') or frame.get('phase2_requested_mode', '')
+    if frame.get('audit_record') == 'PREFLIGHT ONLY':
+        return 'unavailable'
+    mode = frame.get('phase2_motion_mode') or frame.get('phase2_requested_mode') or ''
     if 'PRESCRIBED' in mode:
         return 'prescribed'
     if 'DEMONSTRATION' in mode:
@@ -96,17 +99,16 @@ def trajectory_style(frame):
 def phase_status(frame, trace, final):
     if trace.get('integrated'):
         if final and trace.get('transition_status') in ('GROUND CONTACT', 'UNAVAILABLE', 'STOPPED'):
-            return trace['transition_status'].capitalize(), 'unavailable'
+            return f"{trace['transition_status'].capitalize()} · Illustrative model", 'unavailable'
         model = trajectory_style(frame)
-        return 'Integrated motion' + (' · ASSUMED inputs' if model == 'assumed' else ''), model
+        return 'Illustrative integrated motion' + (' · ASSUMED inputs' if model == 'assumed' else ''), model
     requested = trace.get('phase_durations', {}).get(frame['phase'])
     if frame['phase'] == 'Phase 1':
         if requested == 0:
             return 'Initial state · Zero duration', 'unavailable'
-        motion = frame.get('motion', {})
-        if motion.get('status') in ('UNAVAILABLE', 'UNSUPPORTED'):
-            return 'Motion unavailable · Start state retained', 'unavailable'
         model = trajectory_style(frame)
+        if model == 'unavailable':
+            return 'Motion unavailable · Start state retained', 'unavailable'
         if model == 'illustrative':
             return 'Illustrative vertical force balance', model
         return 'Vertical-only force balance', 'calculated'
@@ -116,14 +118,14 @@ def phase_status(frame, trace, final):
         if requested == 0:
             return 'Zero duration · Prescribed target angles', 'prescribed'
         return 'Prescribed nacelle angles · Position and velocity held', 'prescribed'
-    mode = frame.get('phase2_requested_mode', '')
+    mode = frame.get('phase2_requested_mode') or ''
     if 'PRESCRIBED' in mode:
         label, style = 'Prescribed motion', 'prescribed'
     elif 'DEMONSTRATION' in mode:
         label, style = 'Illustrative planar force demonstration', 'illustrative'
     else:
         label, style = 'Strict physics', trajectory_style(frame)
-    if final and trace.get('transition_status') == 'UNAVAILABLE':
+    if final and trace.get('transition_status') in ('UNAVAILABLE', 'BLOCKED', 'STOPPED'):
         action = 'Stopped' if frame.get('phase2_time_s') else 'Blocked'
         return f'{action} · {label}', 'unavailable'
     if requested == 0:
@@ -137,20 +139,65 @@ def status_detail(frame, trace, final):
     if trace.get('integrated'):
         if final and trace.get('transition_reason'):
             return trace['transition_reason']
-        return ('ASSUMED thrust and RPM, attitude control, hub geometry and diagonal inertia.'
-                if trace.get('assumptions') else '')
+        return trace.get('animation_note') or ''
     if frame['phase'] == 'Phase 1':
         motion = frame.get('motion', {})
         if motion.get('status') in ('UNAVAILABLE', 'UNSUPPORTED'):
             return frame.get('balance', {}).get('reason') or motion.get('reason', '')
-        return frame.get('excluded_loads') or 'Vertical-only model. Pitch and roll are unavailable.'
+        return frame.get('excluded_loads') or 'Vertical-only motion. No integrated attitude response.'
     if frame['phase'] == 'Conversion':
         return frame.get('conversion_reason') or 'Rotor and wing loads are unavailable during conversion. The engine evaluates the angle schedule.'
     if final and trace.get('transition_status') == 'GROUND CONTACT':
         return trace.get('transition_reason', '')
-    reasons = (frame.get('first_force_blocker'), frame.get('force_balance_reason'), frame.get('aero_reason'),
+    reasons = (frame.get('first_force_blocker'), frame.get('first_physics_blocker'),
+               frame.get('force_balance_reason'), frame.get('aero_reason'),
                trace.get('transition_reason') if final else '')
     return next((reason for reason in reasons if reason), '')
+
+
+def geographic_view(trace):
+    """Legacy staged traces retain heading-aligned side-view coordinates."""
+    return trace.get('integrated', False) or (
+        any(finite(frame.get('north_distance_m')) for frame in trace['frames'])
+        and not any(finite(frame.get('forward_distance_m')) for frame in trace['frames'])
+    )
+
+
+def position_components(frame, geographic=False):
+    if geographic:
+        horizontal = ('north_distance_m', 'east_distance_m')
+    else:
+        horizontal = ('forward_distance_m', 'lateral_distance_m')
+    values = tuple(frame.get(key) for key in (*horizontal, 'height_agl_m'))
+    # Integrated legacy frames recorded N/E under the old names as well.
+    if geographic and frame.get('integrated') and not any(key in frame for key in horizontal):
+        return position_components(frame)
+    return tuple(value if finite(value) else None for value in values)
+
+
+def velocity_components(frame, geographic=False):
+    if geographic:
+        horizontal = ('north_velocity_mps', 'east_velocity_mps')
+    else:
+        horizontal = ('forward_velocity_mps', 'lateral_velocity_mps')
+    if geographic and frame.get('integrated') and not any(key in frame for key in horizontal):
+        return velocity_components(frame)
+    values = (frame.get(key) for key in (*horizontal, 'vertical_velocity_mps'))
+    return tuple(value if finite(value) else None for value in values)
+
+
+def phase_timing(trace, timeline, phase):
+    duration = trace.get('phase_elapsed', {}).get(phase)
+    bounds = timeline.phase_ranges.get(phase)
+    if duration is None and bounds is not None:
+        first, last = bounds
+        duration = timeline.frames[last]['simulation_time_s'] - timeline.frames[first]['simulation_time_s']
+    requested = trace.get('phase_durations', {}).get(phase)
+    if bounds is None:
+        return 'Skipped' if requested is None else f'Skipped ({requested:g} s requested)'
+    if requested is not None and duration + 1e-8 < requested:
+        return f'{duration:g} of {requested:g} s'
+    return f'{duration:g} s'
 
 
 def force_tag(label):
@@ -208,10 +255,11 @@ class AnimationView:
         self.trace = trace
         self.timeline = PlaybackTimeline(trace['frames'])
         self.frames = self.timeline.frames
+        self.geographic = geographic_view(trace)
         self.forces = [force_readouts(frame) for frame in self.frames]
         self.inset_scale = rotor_force_scale(self.frames)
         self.current_index = None
-        self.wind_phase = None
+        self.wind_state = None
         self.scene_artists = []
         self.force_text = []
         self.trails = []
@@ -241,9 +289,11 @@ class AnimationView:
         from matplotlib.lines import Line2D
 
         ax = self.scene
-        positions = [(row.get('forward_distance_m'), row.get('height_agl_m')) for row in self.frames]
-        valid = [(x, y) for x, y in positions if x is not None and y is not None and isfinite(x) and isfinite(y)]
-        xs, ys = zip(*valid, (0.0, 0.0))
+        positions = [(x, z) for x, _, z in (position_components(row, self.geographic) for row in self.frames)]
+        valid = [(x, y) for x, y in positions if x is not None and y is not None]
+        if not valid:
+            valid = [(0.0, 0.0)]
+        xs, ys = zip(*valid)
         aspect = FIGURE_SIZE[0] * SCENE_RECT[2] / (FIGURE_SIZE[1] * SCENE_RECT[3])
         vertical_span = max(12.0, max(ys) - min(ys))
         horizontal_span = (max(xs) - min(xs)) / aspect
@@ -253,16 +303,17 @@ class AnimationView:
         x_mid = (max(xs) + min(xs)) / 2
         y_mid = (max(ys) + min(ys)) / 2
         if self.track_position:
-            x_mid = self.frames[0]['forward_distance_m']
-        axis_name = 'North distance (m)' if self.trace.get('integrated') else 'Distance along heading (m)'
+            x_mid = xs[0]
+        axis_name = 'North position (m)' if self.geographic else 'Position along heading (m)'
         ax.set(xlim=(x_mid - self.half_width, x_mid + self.half_width),
                ylim=(y_mid - self.span / 2, y_mid + self.span / 2),
                xlabel=axis_name, ylabel='Height above ground (m)')
         ax.set_aspect('equal', adjustable='box')
         ax.set_axisbelow(True)
         ax.grid(color=GRID, lw=.55)
-        ax.axhspan(y_mid - self.span / 2, 0, facecolor=BG, alpha=.63, zorder=.5)
-        ax.axhline(0, color=MUTED, lw=1.25, alpha=.8)
+        if ax.get_ylim()[0] <= 0:
+            ax.axhspan(y_mid - self.span / 2, 0, facecolor=BG, alpha=.63, zorder=.5)
+            ax.axhline(0, color=MUTED, lw=1.25, alpha=.8)
         ax.tick_params(colors=MUTED, labelsize=8, length=3)
         for axis in (ax.xaxis, ax.yaxis):
             axis.label.set(color=MUTED, fontsize=9)
@@ -270,8 +321,9 @@ class AnimationView:
             spine.set_color(GRID)
         ax.text(.014, .955, 'SIDE VIEW  /  SCHEMATIC AIRFRAME', transform=ax.transAxes, color=CYAN,
                 fontsize=8, va='top', fontweight='bold', zorder=12)
-        ax.text(.983, (0 - ax.get_ylim()[0]) / self.span + .012, 'GROUND', transform=ax.transAxes,
-                color=MUTED, fontsize=8, ha='right', va='bottom', zorder=12)
+        if ax.get_ylim()[0] <= 0:
+            ax.text(.983, (0 - ax.get_ylim()[0]) / self.span + .012, 'GROUND', transform=ax.transAxes,
+                    color=MUTED, fontsize=8, ha='right', va='bottom', zorder=12)
 
         peak = max((abs(force.value_n) for group in self.forces for force in group
                     if force.value_n is not None and force.direction is not None), default=0)
@@ -287,8 +339,12 @@ class AnimationView:
                                      fontsize=8, va='bottom', zorder=12)
 
         for first, last in self.timeline.phase_ranges.values():
-            phase_positions = positions[first:last + 1]
+            phase_positions = tuple(positions[index] if trajectory_style(self.frames[index]) != 'unavailable'
+                                    else (None, None) for index in range(first, last + 1))
             style = trajectory_style(self.frames[last])
+            if style == 'unavailable':
+                style = next((trajectory_style(frame) for frame in reversed(self.frames[first:last])
+                              if trajectory_style(frame) != 'unavailable'), 'unavailable')
             color, linestyle = STYLES[style]
             line, = ax.plot([], [], color=color, ls=linestyle, lw=1.3, alpha=.85, zorder=2)
             self.trails.append((first, phase_positions, line))
@@ -311,15 +367,7 @@ class AnimationView:
         self.progress = []
         for index, (phase, label) in enumerate(zip(PHASES, PHASE_LABELS)):
             bounds = self.timeline.phase_ranges.get(phase)
-            info = 'Skipped'
-            if bounds is not None:
-                first, last = bounds
-                duration = self.frames[last]['simulation_time_s'] - self.frames[first]['simulation_time_s']
-                requested = self.trace.get('phase_durations', {}).get(phase)
-                if requested is not None and duration + 1e-8 < requested:
-                    info = f'{duration:g} of {requested:g} s'
-                else:
-                    info = f'{duration:g} s'
+            info = phase_timing(self.trace, self.timeline, phase)
             color = CYAN if phase != 'Conversion' or self.trace.get('integrated') else PRESCRIBED
             ax.add_patch(Rectangle((index, .10), .965, .13, facecolor=GRID, edgecolor='none'))
             progress = Rectangle((index, .10), 0, .13, facecolor=color, edgecolor='none')
@@ -363,20 +411,24 @@ class AnimationView:
         self.draw_scene(index, frame)
         self.draw_force_readout(self.forces[index])
         draw_rotor_inset(self.rotor, frame, force_scale_n=self.inset_scale)
-        if phase != self.wind_phase:
-            draw_wind(self.wind, self.trace['wind_velocity_ned_mps'], self.trace['wind_speed_mps'],
-                      self.trace['wind_from_deg'], phase, integrated=self.trace.get('integrated', False))
-            self.wind_phase = phase
+        wind_state = (phase, frame.get('heading_deg'))
+        if wind_state != self.wind_state:
+            draw_wind(self.wind, self.trace.get('wind_velocity_ned_mps'), self.trace.get('wind_speed_mps'),
+                      self.trace.get('wind_from_deg'), phase, integrated=self.trace.get('integrated', False),
+                      heading_deg=wind_state[1])
+            self.wind_state = wind_state
 
     def draw_state(self, frame):
         height = quantity(frame.get('height_agl_m'), ' m')
-        forward = quantity(frame.get('forward_distance_m'), ' m')
-        lateral = quantity(frame.get('lateral_distance_m'), ' m')
-        speeds = ' / '.join(quantity(frame.get(key), '', 2) for key in
-                            ('forward_velocity_mps', 'lateral_velocity_mps', 'vertical_velocity_mps'))
+        altitude = quantity(frame.get('altitude_msl_m'), ' m')
+        geographic = self.geographic or any(key in frame for key in ('north_distance_m', 'east_distance_m'))
+        horizontal = position_components(frame, geographic)[:2]
+        first, second = (quantity(value, ' m') for value in horizontal)
+        speeds = ' / '.join(quantity(value, '', 2) for value in velocity_components(frame, geographic))
         pitch = quantity(frame.get('pitch_attitude_deg'), '°')
         roll = quantity(frame.get('roll_attitude_deg'), '°')
-        heading = quantity(frame.get('heading_deg'), '°', 0)
+        bearing = frame.get('heading_deg')
+        heading = quantity(bearing % 360 if finite(bearing) else None, '°', 1)
         left = quantity(frame.get('left_nacelle_deg'), '°')
         right = quantity(frame.get('right_nacelle_deg'), '°')
         pitch_status = frame.get('pitch_attitude_status')
@@ -389,9 +441,10 @@ class AnimationView:
         alpha = quantity(frame.get('wing_alpha_deg'), '°')
         integrated = frame.get('integrated')
         alpha_readout = f'     Wing AoA  {alpha}' if integrated else ''
-        axes = ('North', 'East', 'N / E / U') if integrated else ('Forward', 'Right', 'F / R / U')
+        axes = ('North', 'East', 'N / E / U') if geographic else ('Forward', 'Right', 'F / R / U')
         self.state_text.set_text(
-            f'AGL  {height}{ground}     {axes[0]}  {forward}     {axes[1]}  {lateral}\n'
+            f'AGL  {height}     MSL  {altitude}{ground}\n'
+            f'{axes[0]}  {first}     {axes[1]}  {second}\n'
             f'Ground velocity {axes[2]}  {speeds} m/s\n'
             f'Pitch  {pitch}     Roll  {roll}     Heading  {heading}\n'
             f'Nacelles  L {left}   /   R {right}{alpha_readout}'
@@ -408,21 +461,21 @@ class AnimationView:
             xs, ys = zip(*shown) if shown else ((), ())
             trail.set_data(xs, ys)
 
-        forward, height = frame.get('forward_distance_m'), frame.get('height_agl_m')
-        if forward is None or height is None:
+        horizontal, _, height = position_components(frame, self.geographic)
+        if horizontal is None or height is None:
             self.attitude_note.set_text('Position unavailable')
             return
         if self.track_position:
-            self.scene.set_xlim(forward - self.half_width, forward + self.half_width)
+            self.scene.set_xlim(horizontal - self.half_width, horizontal + self.half_width)
         pitch_value = frame.get('pitch_attitude_deg')
-        pitch = radians(pitch_value or 0)
-        self.attitude_note.set_text('Pitch unavailable · Outline shown level' if pitch_value is None else '')
+        pitch = radians(pitch_value) if finite(pitch_value) else 0
+        self.attitude_note.set_text('Pitch unavailable · Outline shown level' if not finite(pitch_value) else '')
         scale = self.span * .068
-        position = (forward, height + .46 * scale)
-        self.scene_artists.extend(self.scene.plot(forward, height, 'o', color=CYAN, markersize=2.4, zorder=4))
+        position = (horizontal, height + .46 * scale)
+        self.scene_artists.extend(self.scene.plot(horizontal, height, 'o', color=CYAN, markersize=2.4, zorder=4))
         self.scene_artists.extend(draw_aircraft(self.scene, frame, position, scale, pitch))
         roll = frame.get('roll_attitude_deg')
-        if frame.get('integrated') and roll is not None:
+        if finite(roll):
             # Rear-view wing line and level reference, independent of the side-view pitch.
             cx, cy = .924, .866
             aspect = self.scene.bbox.width / self.scene.bbox.height
@@ -601,13 +654,19 @@ def export_gif(trace, export_path):
 def export_html(trace, path):
     """Save a standalone browser player with adjustable playback speed."""
     timeline = PlaybackTimeline(trace['frames'])
+    geographic = geographic_view(trace)
     frames = []
-    for offset, frame in zip(timeline.offsets, timeline.frames):
+    for index, (offset, frame) in enumerate(zip(timeline.offsets, timeline.frames)):
+        final = index == len(timeline.frames) - 1
+        status, _ = phase_status(frame, trace, final)
+        attitude = tuple(frame.get(key) for key in ('pitch_attitude_deg', 'roll_attitude_deg', 'heading_deg'))
         frames.append(dict(
             offset=offset, time=frame['simulation_time_s'], phase=frame['phase'],
-            position=[frame.get(key) for key in ('forward_distance_m', 'lateral_distance_m', 'height_agl_m')],
-            velocity=[frame.get(f'{axis}_velocity_mps') for axis in ('forward', 'lateral', 'vertical')],
-            attitude=[frame.get(key) for key in ('pitch_attitude_deg', 'roll_attitude_deg', 'heading_deg')],
+            status=status, detail=status_detail(frame, trace, final), trajectory=trajectory_style(frame),
+            position=position_components(frame, geographic), velocity=velocity_components(frame, geographic),
+            geographicPosition=position_components(frame, True), geographicVelocity=velocity_components(frame, True),
+            altitudeMSL=frame.get('altitude_msl_m'), groundElevationMSL=frame.get('ground_elevation_msl_m'),
+            attitude=[*attitude[:2], attitude[2] % 360 if finite(attitude[2]) else None],
             nacelles=[frame.get(f'{side}_nacelle_deg') for side in ('left', 'right')],
             wing_alpha=frame.get('wing_alpha_deg'),
             forces=[asdict(force) for force in force_readouts(frame)],
@@ -615,9 +674,15 @@ def export_html(trace, path):
                          h=asdict(_rotor_in_plane(frame, side, 'h')), y=asdict(_rotor_in_plane(frame, side, 'y')))
                     for side in ('left', 'right')],
         ))
-    data = dict(frames=frames, duration=timeline.duration, mastScale=rotor_force_scale(timeline.frames),
-                defaultSpeed=DEFAULT_PLAYBACK_SPEED, speedOptions=PLAYBACK_SPEEDS,
-                note=' '.join(trace.get('assumptions', ())))
+    data = dict(
+        frames=frames, duration=timeline.duration, geographic=geographic,
+        mastScale=rotor_force_scale(timeline.frames),
+        defaultSpeed=DEFAULT_PLAYBACK_SPEED, speedOptions=PLAYBACK_SPEEDS,
+        phaseTiming={phase: phase_timing(trace, timeline, phase) for phase in PHASES},
+        wind=dict(speed=trace.get('wind_speed_mps'), bearing=trace.get('wind_from_deg'),
+                  velocity=trace.get('wind_velocity_ned_mps')),
+        note=' '.join(trace.get('assumptions', ())),
+    )
     template = Path(__file__).with_name('tmpe_animation_player.html').read_text(encoding='utf-8')
     payload = json.dumps(data, allow_nan=False, separators=(',', ':')).replace('<', '\\u003c')
     path.parent.mkdir(parents=True, exist_ok=True)

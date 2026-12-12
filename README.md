@@ -6,16 +6,44 @@ Educational Python prototype that integrates an XV-15 takeoff, nacelle transitio
 
 ```bash
 python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py'
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --non-interactive --no-animate --wind-speed 4 --wind-from 270
-python3 -m unittest discover -s tests -v
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --mode custom
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --mode test --non-interactive --no-animate
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --mode benchmark
+python3 -B -m unittest discover -s tests -v
 ```
 
-TMPE shows the scenario before calculating. Accept the reviewed values with Enter at **Edit run inputs? [y/N]**, or answer Yes to edit them individually. Enter at any input prompt keeps its current value. The default flight starts stationary and level on the runway with calm air at 1.225 kg/m³ and 15 °C, 5,896.70081 kg mass, 565 RPM, baseline CT 0.0102, and 40° flap / 25° flaperon. Phase 1 lasts 10 seconds, transition ramps both nacelles from 90° to 0° over 12 seconds, and Phase 2 lasts 20 seconds. The total is 42 seconds.
+From a terminal, the first command opens the mode menu. The custom editor prompts for basic inputs and offers advanced settings before the review. Enter keeps the displayed value, and typing `default` restores an individual setting. From the review, confirm, edit, restore all defaults, or cancel.
 
-- **Animation.** The **Show the animation after the simulation? [Y/n]** prompt defaults to Yes. `--animate` and `--no-animate` set the choice directly. `--non-interactive` accepts the reviewed inputs and uses the animation default unless an animation flag is given. TMPE saves the reports before opening the animation or saving `tmpe-flight.html` in the run folder on a headless system. The interactive player starts at 0.5× and offers speeds from 0.25× to 4×. Use `--animation-export PATH.html` or `--animation-export PATH.gif` for an explicit export. GIF export uses Matplotlib and Pillow.
-- **Weather and timing.** Use `--air-density` (kg/m³), `--temperature` (°C), `--wind-speed` (m/s), `--wind-from` (degrees clockwise from north), `--phase1-duration`, `--conversion-duration`, `--phase2-duration`, or `--dt` (seconds).
-- **Initial state and aircraft.** Use `--start-position N:E:AGL` (m), `--start-velocity N:E:UP` (m/s), `--start-attitude ROLL:PITCH:HEADING` (degrees), `--start-rates P:Q:R` (degrees/s), `--mass-kg`, `--rotor-rpm`, `--rotor-ct`, `--nacelle-start`, `--nacelle-end`, or `--transition-flaps FLAP:FLAPERON` (degrees). Flap pairs are `0:0`, `20:12.5`, `40:25`, and `75:47`.
-- Use `--check-nasa-wing-lookup` to check an exact CL/CD point or `--trim-benchmark` to run the isolated GTRS trim comparison.
+The fixed mathematical test starts stationary and level on the runway at 1.225 kg/m³ and 15 °C with calm wind, 5,896.70081 kg mass, 565 RPM, prototype CT 0.0102, and 40° flap / 25° flaperon. Phase 1 runs for 10 s, conversion ramps the nacelles from 90° to 0° over 12 s, and Phase 2 runs for 20 s. The total is 42 s. `--trim-benchmark` is the original entry point for the isolated NASA steady-trim comparison. `--check-nasa-wing-lookup` checks an exact CL/CD table point.
+
+### Custom settings
+
+| Settings | Units and effect |
+| --- | --- |
+| `--wind-speed`, `--wind-from` | Speed in m/s. Meteorological bearing is clockwise from north and identifies the origin. 0° is north, 90° east, 180° south, and 270° west. The engine subtracts the wind travel vector from geographic ground velocity before rotating into body axes. |
+| `--air-density`, `--temperature` | Density in kg/m³ feeds dynamic pressure and rotor loads. The default approximates standard sea-level conditions. Temperature in °C feeds the speed of sound and Mach calculations. |
+| `--ground-elevation`, `--start-position N:E:AGL` | Position in metres from the runway origin. Aircraft altitude MSL is ground elevation MSL plus height AGL. Density stays at the selected constant value. The rotor ground-effect input uses hub height above the runway. |
+| `--start-velocity N:E:UP`, `--start-attitude ROLL:PITCH:HEADING`, `--start-rates P:Q:R` | Ground velocity is in m/s. Roll is positive right wing down, pitch is positive nose up, and heading is clockwise from geographic north. Body rates are in degrees/s about the roll, pitch, and yaw axes. The illustrative controller targets the initial heading. |
+| `--phase1-duration`, `--conversion-duration`, `--phase2-duration`, `--dt` | All in seconds. The timestep range is 0.01–0.1 s and the final step in each completed phase is shortened if necessary. |
+| `--mass-kg`, `--rotor-rpm`, `--nacelle-start`, `--nacelle-end`, `--transition-flaps` | Mass in kg, common rotor speed in rpm, and common nacelle angles in degrees (0° forward and 90° up). Use `0:0`, `20:12.5`, `40:25`, or `75:47` degrees for the flap and flaperon pair. |
+| `--rotor-model fixed-ct`, `--rotor-ct` | Illustrative fixed-CT baseline. The controller uses it with density, fixed RPM, and XML rotor geometry to establish reference thrust. |
+| `--rotor-model collective`, `--collective-pitch`, `--collective-config` | Illustrative thrust baseline from a configured local pitch-to-CT relationship. Pitch is in degrees for both rotors. The bundled aircraft calibration is unavailable. An explicitly supplied model JSON can provide calibrated data or a labelled software-test fixture. |
+| `--physics-mode strict`, `--pitch-mode nasa-trim`, `--aero-polar` | Strict reports available component loads and blockers. NASA trim pitch is optional and uses steady, level, chart-covered Phase 2 conditions. An optional external polar CSV uses `alpha_deg,cl,cd` for the geometric diagnostic and is recorded with the run. |
+
+The illustrative mode integrates position, velocity, attitude, and body rates through all three phases while following the prescribed nacelle schedule. It stops if the model cannot continue, such as at descending runway contact or when takeoff fails. The strict audit cannot advance aircraft motion with the bundled load inputs. It samples the nacelle schedule while holding the initial state, then evaluates the Phase 2 starting condition and reports any unavailable loads. A blocked run saves its diagnostic records and returns exit status 1. Legacy vertical, planar, and prescribed-kinematic test interfaces remain available as Python functions.
+
+A completed 0.98 s custom run with a west wind, an eastward initial heading, and a runway at 640 m MSL can be reproduced with this command.
+
+```bash
+python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' \
+  --mode custom --non-interactive --no-animate \
+  --wind-speed 4 --wind-from 270 --air-density 1.18 --temperature 12 \
+  --ground-elevation 640 --start-position 10:20:100 \
+  --start-attitude 1:2:90 --start-velocity 0:24:1 \
+  --phase1-duration .23 --conversion-duration .34 --phase2-duration .41 --dt .1
+```
+
+Playback defaults to Yes. Use `--no-animate` to skip opening it, `--animation-export PATH.html` or `--animation-export PATH.gif` for an explicit export, and `--plots history`, `--plots coefficients`, or `--plots all` for PNG reports. GIF export uses Matplotlib and Pillow. PNG plots use Matplotlib. Playback and plots use the recorded samples.
 
 ## Run records
 
@@ -23,12 +51,14 @@ Each run writes a unique `output/tmpe_run_<UTC timestamp>_<id>/` folder. Use `--
 
 | File | Contents |
 | --- | --- |
-| `run_inputs.csv` | Reviewed inputs, units, sources, and assumptions |
+| `run_inputs.csv` | Reviewed values, units, defaults, sources, applicable phases, validation status, and assumptions |
 | `flight_audit.csv` | Complete per-timestep record |
 | `phase_1_history.csv`, `transition_history.csv`, `phase_2_history.csv` | Phase state, loads, and coefficient histories |
 | `aerodynamic_lookup.csv` | AoA, Mach, CL/CD table matches and fallbacks, wing lift and drag |
 | `rotor_hy.csv` | Rotor forces, mast-axis H/Y, and operating inputs |
 | `blockers_assumptions_status.csv` | Assumptions, source and status fields, and information on unavailable calculations |
+| `stage2_aero.csv`, `stage2_rotors.csv`, `stage2_checkpoints.csv`, `stage2_blockers.csv` | Phase 2 aerodynamic, per-rotor, checkpoint and blocker records with scenario context |
+| `stage2_strict_physics_mode.csv` | Full Phase 2 audit rows for a strict run |
 
 Join timestep files by `run_id` and `sample_index`. Shared phase boundaries have an entry for each phase with the same integrated state. CSV generation runs independently of the animation choice.
 
@@ -51,8 +81,8 @@ flowchart TD
 
 - `mass.xml`, `rotor.xml`, and `geometry.xml` supply the design mass, rotor geometry, and cited configuration values.
 - Assumed test controls blend axial thrust based on the prototype CT of 0.0102 at fixed 565 RPM, with 5 m/s climb and 55 m/s forward-speed targets. The attitude controller uses interpolated diagonal inertia. Complete tail and fuselage loads, rotor hub couples, and vibration are outside the load model.
-- Uncovered wing coefficients use the nearest supported Mach boundary at the same AoA or a flat-plate estimate. The audit records assumed rotor and wing-wake inputs.
-- This prototype is for software and equation testing. XV-15 flight-test validation is pending.
+- Illustrative wing coefficients may use the nearest supported Mach boundary at the same AoA or a flat-plate estimate. The audit records assumed rotor and wing-wake inputs. The strict NASA calculation requires the sourced rotor correction and table coverage before it can evaluate the corresponding loads.
+- This prototype and its default inputs are for software and equation testing. XV-15 flight-test validation is pending.
 
 ## References and maintenance
 
