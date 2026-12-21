@@ -115,4 +115,13 @@ The interrupted run already completed the thrust-conditioned upstream check usin
 
 The provisional zero-rate algebra in §1 gave about **171.63 profile hp and 192.68 lift hp**, or **364.31 hp** on the left with the A-31 flap angles treated as mast-axis inputs. The result is **176.09 hp below** the printed 540.4 hp. A term-by-term check reproduced that total. The first two lift terms contribute +654.71 hp and −437.51 hp, so their coefficient subscripts and normalization are especially important to verify. A-31 gives a total, so the two component values have no individual printed target. Check the A-32 transcription and the compatibility of the blade pitch and thrust/flap state before adjusting any coefficients. The explicit coning term is zero in this replay. [A-31 data and sign notes](<../MY_physics_engine/data(v.2)/xv15_hy_trim_benchmark.csv>) · [CR-166536 A-32](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=100)
 
-**Resume here.** Obtain a readable image of printed A-32 or the matching rotor routine, check the §11 terms in §1 against it, and repeat only the conditional power calculation from the preserved A-31 inputs and intermediate results.
+## Implementation and A-31 result
+
+The benchmark modes now run the §11 candidate separately from the existing reference checks. The evaluator uses reported axial thrust and treats the printed steady flap angles as mast-axis inputs. It uses eight active blade segments for the default deck and reuses the TMPE inflow and blade-drag calculations. Printed power, torque, and power coefficient are withheld from the aerodynamic calculation. [Benchmark input and holdout path](../MY_physics_engine/xv15_trim_benchmark.py#L121)
+
+| Quantity | Calculated, each rotor at shown precision | A-31 reference per rotor | Signed error |
+| --- | ---: | ---: | ---: |
+| Rotor shaft power | 364.313 hp (271.668 kW) | 540.4 hp | −32.58% |
+| Rotor shaft torque | 3,248.58 ft·lbf (4,404.49 N·m) | 4,819 ft·lbf | −32.59% |
+
+The calculation remains provisional. The A-32 grouping requires scan or source-code confirmation. The theory discussion also mentions empirical profile-drag modifications involving inflow and advance ratios. Their applicable form and coefficients should be checked against the GTRSIM code before attributing the A-31 gap to any single term. An unconditional prediction still needs the coupled axial thrust update and steady flap forcing. Figure A-12 remains a separate flight-test comparison pending matched test conditions. [CR-166536 p. 13 and printed A-32](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=100)

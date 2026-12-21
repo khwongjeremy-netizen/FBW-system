@@ -2331,6 +2331,75 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
     return h, y, audit
 
 
+def calculate_xv15_shaft_power(*, shaft_omega_rad_s, effective_tip_speed_mps, q6_n, mu,
+                               total_inflow, induced_inflow, inflow_distribution, cs2, cc1, cc3,
+                               lateral_cyclic_rad, longitudinal_cyclic_rad,
+                               longitudinal_flap_rad, lateral_flap_rad, p_hat, q_hat,
+                               profile_drag_factor, coning_rad=None, delta3_tan=None):
+    """Evaluate the provisional CR-166536 A-32 model at a resolved rotor operating point.
+
+    Angles and normalized rates use local wind-mast axes. Q6 times effective
+    tip speed gives the aerodynamic power scale in watts. Shaft torque is
+    positive for resistance to local rotation and uses unprimed shaft speed.
+    """
+    result = dict(status='UNAVAILABLE', reason='', lift_power_w=None, profile_power_w=None,
+                  shaft_power_w=None, shaft_power_shp=None, shaft_torque_nm=None)
+    positive_inputs = (('shaft speed Ω', shaft_omega_rad_s), ('effective tip speed Ω′R', effective_tip_speed_mps),
+                       ('Q6', q6_n))
+    inputs = (
+        ('advance ratio μ', mu), ('total inflow λ', total_inflow), ('induced inflow λ_i', induced_inflow),
+        ('inflow distribution K', inflow_distribution), ('CS2', cs2), ('CC1', cc1), ('CC3', cc3),
+        ('wind-mast cyclic A-bar1', lateral_cyclic_rad), ('wind-mast cyclic B-bar1', longitudinal_cyclic_rad),
+        ('wind-mast flap a-bar1', longitudinal_flap_rad), ('wind-mast flap b-bar1', lateral_flap_rad),
+        ('wind-mast rate p-hat', p_hat), ('wind-mast rate q-hat', q_hat), ('profile drag Cdf', profile_drag_factor),
+    )
+    missing = [label for label, value in positive_inputs if rotor_input_number(value, positive=True) is None]
+    missing.extend(label for label, value in inputs if rotor_input_number(value) is None)
+    for label, value in (('advance ratio μ', mu), ('profile drag Cdf', profile_drag_factor)):
+        if rotor_input_number(value) is not None and value < 0:
+            missing.append(label)
+    if rotor_input_number(q_hat) is not None and q_hat != 0 and mu != 0:
+        if rotor_input_number(coning_rad) is None:
+            missing.append('operating coning a0')
+    has_rate_terms = any(rotor_input_number(rate) not in (None, 0) for rate in (p_hat, q_hat))
+    if has_rate_terms and rotor_input_number(delta3_tan) is None:
+        missing.append('pitch-flap coupling tan(δ3)')
+    if missing:
+        result['reason'] = 'Missing or invalid: ' + ', '.join(missing)
+        return result
+
+    # A-32 indexed grouping follows the checkpoint transcription. Separate
+    # the flapping squares from the cyclic and delta-three terms.
+    longitudinal_flap = longitudinal_flap_rad - p_hat
+    lateral_flap = lateral_flap_rad - (4 / 3) * inflow_distribution * induced_inflow + q_hat
+    cyclic_flap_factor = .5 * cc3 + cs2 * total_inflow
+    pitch_flap_term = 0.0
+    if has_rate_terms:
+        pitch_flap_term = .5 * cc3 * delta3_tan * (lateral_flap_rad * p_hat + longitudinal_flap_rad * q_hat)
+    lift_factor = (
+        cs2 * (total_inflow - .5 * mu * p_hat)
+        - cc1 * total_inflow * (total_inflow - mu * longitudinal_flap_rad)
+        - .5 * cc3 * (longitudinal_flap * longitudinal_flap + lateral_flap * lateral_flap)
+        - longitudinal_cyclic_rad * (cyclic_flap_factor * longitudinal_flap + .5 * cc1 * total_inflow * mu)
+        + lateral_cyclic_rad * cyclic_flap_factor * lateral_flap
+        - pitch_flap_term
+    )
+    coning_term = coning_rad * mu * q_hat if q_hat != 0 and mu != 0 else 0.0
+    profile_factor = (profile_drag_factor * math.hypot(1, (4 / 3) * total_inflow)
+                      * (.75 + (2 / 3) * mu * mu - coning_term))
+    power_scale = q6_n * effective_tip_speed_mps
+    lift_power = power_scale * lift_factor
+    profile_power = power_scale * profile_factor
+    shaft_power = lift_power + profile_power
+    torque = shaft_power / shaft_omega_rad_s
+    if any(rotor_input_number(value) is None for value in (lift_power, profile_power, shaft_power, torque)):
+        result['reason'] = 'The operating inputs yield nonfinite shaft power or torque.'
+        return result
+    result.update(status='PROVISIONAL', lift_power_w=lift_power, profile_power_w=profile_power,
+                  shaft_power_w=shaft_power, shaft_power_shp=shaft_power / SHP_TO_W, shaft_torque_nm=torque)
+    return result
+
+
 def audit_rotor_value(audit, key, value, units, source, *, status='CALCULATED', reason=''):
     audit.update({key: value, f'{key}_units': units, f'{key}_source': source,
                   f'{key}_status': status if value is not None else 'UNAVAILABLE',
@@ -7377,7 +7446,8 @@ def main(argv=None):
         return XV15_TRIM_BENCHMARK['report_xv15_trim_benchmark'](
             aircraft, XV15RotorInputs, XV15RotorOperatingPoint, XV15InPlaneState, calculate_xv15_rotor_flow,
             XV15_LATERAL_MAST_TILT_DEG, XV15_MAST_TILT_SOURCE,
-            blade_inputs=xv15_gtrs_blade_inputs(aircraft), use_report_geometry=True)
+            blade_inputs=xv15_gtrs_blade_inputs(aircraft), use_report_geometry=True,
+            calculate_shaft_power=calculate_xv15_shaft_power)
 
     report = runpy.run_path(str(PROJECT_DIR / 'tmpe_run_report.py'))
     try:

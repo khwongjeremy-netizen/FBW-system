@@ -118,9 +118,72 @@ def report_a31_hy_reference(reference=None):
         print(reference['a31_reference_match_status'] + (f' — {reason}' if reason else ''))
 
 
+def evaluate_a31_shaft_power(inputs, initial_flow, flow_at_trim, calculate_shaft_power):
+    """Condition the rotor-flow calculation on A-31 thrust and steady flap angles."""
+    conditioned = {}
+    for side, reported in TRIM_ROTORS.items():
+        point = getattr(inputs, side)
+        state = point.in_plane_state
+        xi = initial_flow.get(f'{side}_wind_azimuth_rad')
+        a_wind = b_wind = None
+        if xi is not None:
+            # Invert the A-29 wind-mast to mast flap transform.
+            a_mast = math.radians(float(reported['longitudinal_flap_deg']))
+            b_mast = math.radians(float(reported['lateral_flap_deg']))
+            a_wind = a_mast * math.cos(xi) - b_mast * math.sin(xi)
+            b_wind = a_mast * math.sin(xi) + b_mast * math.cos(xi)
+        flap_source = f'{TRIM_SOURCE}, printed A1/B1 treated as mast-axis flap angles'
+        provenance = state.report_input_sources + (
+            ('longitudinal_flap_rad', flap_source),
+            ('lateral_flap_rad', flap_source),
+        )
+        active_segments = state.twist_active_segments
+        if active_segments is None and state.twist_stations is None:
+            active_segments = 8
+            provenance += (('twist_active_segments', 'NASA CR-166535 p. I-3, XV-15 XNASEG'),)
+        power_state = replace(state, longitudinal_flap_rad=a_wind, lateral_flap_rad=b_wind,
+                              twist_active_segments=active_segments, report_input_sources=provenance)
+        conditioned[side] = replace(point, t_n=float(reported['thrust_lbf']) * LBF_N,
+                                    t_source=f'{TRIM_SOURCE}, printed rotor axial thrust',
+                                    in_plane_state=power_state)
+    flow = flow_at_trim(replace(inputs, **conditioned))
+
+    results = {}
+    for side, reported in TRIM_ROTORS.items():
+        def value(key):
+            return flow.get(f'{side}_{key}')
+
+        power = calculate_shaft_power(
+            shaft_omega_rad_s=value('rotor_omega_rad_s'), effective_tip_speed_mps=value('in_plane_effective_tip_speed_mps'),
+            q6_n=value('in_plane_q6_n'), mu=flow.get(f'mu_{side}'), total_inflow=value('in_plane_total_inflow'),
+            induced_inflow=value('in_plane_induced_inflow'), inflow_distribution=value('in_plane_inflow_distribution'),
+            cs2=value('in_plane_cs2'), cc1=value('in_plane_cc1'), cc3=value('in_plane_derived_cc3'),
+            lateral_cyclic_rad=value('in_plane_lateral_cyclic_wind_rad'),
+            longitudinal_cyclic_rad=value('in_plane_longitudinal_cyclic_wind_rad'),
+            longitudinal_flap_rad=value('in_plane_longitudinal_flap_rad'),
+            lateral_flap_rad=value('in_plane_lateral_flap_rad'),
+            p_hat=value('wind_mast_p_hat'), q_hat=value('wind_mast_q_hat'),
+            profile_drag_factor=value('in_plane_profile_drag_factor'), coning_rad=value('in_plane_coning_rad'),
+            delta3_tan=flow.get('rotor_delta3_tan'),
+        )
+        # Use the printed power and torque only after the aerodynamic calculation.
+        reference_power = float(reported['power_shp'])
+        reference_torque = float(reported['torque_ft_lbf'])
+        torque_nm = power['shaft_torque_nm']
+        torque_ft_lbf = None if torque_nm is None else torque_nm / (FT_M * LBF_N)
+        power_shp = power['shaft_power_shp']
+        results[side] = dict(power, shaft_torque_ft_lbf=torque_ft_lbf, reference_shp=reference_power,
+                             reference_torque_ft_lbf=reference_torque,
+                             power_error_pct=None if power_shp is None or not reference_power else
+                             100 * (power_shp - reference_power) / reference_power,
+                             torque_error_pct=None if torque_ft_lbf is None or not reference_torque else
+                             100 * (torque_ft_lbf - reference_torque) / reference_torque)
+    return results
+
+
 def evaluate_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_plane_state_type, calculate_rotor_flow,
                                 lateral_mast_tilt_deg, lateral_mast_tilt_source, *, blade_inputs=None,
-                                use_report_geometry=False):
+                                use_report_geometry=False, calculate_shaft_power=None):
     """Compare A-31 with TMPE at the printed condition using the printed swashplate controls."""
     rpm = float(TRIM['rpm'])
     density = float(TRIM['density_slug_ft3']) * SLUG_FT3_KG_M3
@@ -159,8 +222,12 @@ def evaluate_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in
                          lateral_mast_tilt_deg=lateral_mast_tilt_deg,
                          lateral_mast_tilt_source=lateral_mast_tilt_source,
                          left=point('left'), right=point('right'))
-    independent = calculate_rotor_flow(inputs, aircraft, mast, float(TRIM['pitch_deg']), None, None, density,
-                                           temperature_c=temperature, in_plane_mode='equation')[1]
+
+    def flow_at_trim(rotor_inputs):
+        return calculate_rotor_flow(rotor_inputs, aircraft, mast, float(TRIM['pitch_deg']), None, None, density,
+                                    temperature_c=temperature, in_plane_mode='equation')[1]
+
+    independent = flow_at_trim(inputs)
     rows = []
 
     def comparison(side, quantity, printed, calculated, method, reason=''):
@@ -221,15 +288,42 @@ def evaluate_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in
         replayed_crf = (None if dn is None else
                         math.hypot(*(float(reported[key]) * LBF_N for key in ('thrust_lbf', 'h_lbf', 'y_lbf'))) / dn)
         comparison(side, 'C_RF', None, replayed_crf, 'A-38 replay using printed T, H, Y')
-    return dict(density_kg_m3=density, radius_m=independent['rotor_radius_m'], radius_source=radius_source, rows=rows)
+    result = dict(density_kg_m3=density, radius_m=independent['rotor_radius_m'], radius_source=radius_source, rows=rows)
+    if calculate_shaft_power is not None:
+        result['shaft_power'] = evaluate_a31_shaft_power(inputs, independent, flow_at_trim, calculate_shaft_power)
+    return result
+
+
+def report_a31_shaft_power(results):
+    print('\nA-31 SHAFT POWER AND TORQUE — PROVISIONAL SECTION 11 COMPARISON')
+    print('Inputs include printed axial thrust and steady flap angles treated as mast-axis values.')
+    print('TMPE iterates induced inflow and calculates blade drag with the supplied thrust. '
+          'The default blade deck uses eight aerodynamic segments (CR-166535 p. I-3).')
+    print('Printed shaft power and torque are comparison targets.')
+    for side, result in results.items():
+        if result['shaft_power_w'] is None:
+            print(f"{side.title()} rotor — UNAVAILABLE | {result['reason']}")
+            continue
+        power_error, torque_error = result['power_error_pct'], result['torque_error_pct']
+        power_delta = '' if power_error is None else f' ({power_error:+.2f}%)'
+        torque_delta = '' if torque_error is None else f' ({torque_error:+.2f}%)'
+        print(f"{side.title()} rotor | {result['shaft_power_shp']:.3f} hp "
+              f"({result['shaft_power_w'] / 1000:.3f} kW) vs {result['reference_shp']:g} hp{power_delta} | "
+              f"{result['shaft_torque_ft_lbf']:.2f} ft·lbf ({result['shaft_torque_nm']:.2f} N·m) "
+              f"vs {result['reference_torque_ft_lbf']:g} ft·lbf{torque_delta}")
+        print(f"  Lift/inflow contribution {result['lift_power_w'] / 1000:.3f} kW | "
+              f"Profile drag {result['profile_power_w'] / 1000:.3f} kW")
+    print('Signed errors are relative to the printed quantities. A-32 equation grouping requires scan confirmation.')
+    print('An independent trim prediction requires the coupled axial thrust and steady flap equations.')
 
 
 def report_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_plane_state_type, calculate_rotor_flow,
                                lateral_mast_tilt_deg, lateral_mast_tilt_source, *, blade_inputs=None,
-                               use_report_geometry=False):
+                               use_report_geometry=False, calculate_shaft_power=None):
     result = evaluate_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_plane_state_type, calculate_rotor_flow,
                                          lateral_mast_tilt_deg, lateral_mast_tilt_source, blade_inputs=blade_inputs,
-                                         use_report_geometry=use_report_geometry)
+                                         use_report_geometry=use_report_geometry,
+                                         calculate_shaft_power=calculate_shaft_power)
     print(f'XV-15 TRIM BENCHMARK — {TRIM_SOURCE}')
     report_a31_hy_reference()
     radius = '' if result['radius_m'] is None else f"{result['radius_m']:.6g} m"
@@ -248,4 +342,6 @@ def report_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in_p
             if row['reason']:
                 method += ' | ' + row['reason']
         print(f"{row['side']:<6} {row['quantity']:<27} {printed:>23} {calculated:>13} {delta:>13}  {method}")
+    if 'shaft_power' in result:
+        report_a31_shaft_power(result['shaft_power'])
     print('SOFTWARE COMPARISON — UNVALIDATED: GTRS trim values are reference/benchmark diagnostics; no flight validation is claimed.')
