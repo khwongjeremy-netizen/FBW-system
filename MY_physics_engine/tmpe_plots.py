@@ -19,6 +19,50 @@ SECONDARY_COLOR = '#b74d19'
 GRID_COLOR = '#dce3e9'
 
 
+def plot_xv15_experimental(path, rows, tolerance_pct):
+    """Save measured and calculated isolated-hover power and paired residuals."""
+    figure = Figure(figsize=(9.0, 6.6), layout='constrained')
+    FigureCanvasAgg(figure)
+    power, residual = figure.subplots(2, 1, sharex=True, gridspec_kw={'height_ratios': (2, 1)})
+    figure.suptitle('XV-15 isolated rotor hover', fontsize=16, fontweight='bold')
+    power.set_title('NASA CR-2017-219486 Table A-2 · wind-corrected power', fontsize=11)
+    compared = [row for row in rows if row['signed_error_pct'] is not None]
+    for values, key_x, key_y, label, color, marker in (
+        (compared, 'ct_measured', 'cp_measured', 'NASA measurement', PRIMARY_COLOR, 'o'),
+        (compared, 'ct_input', 'cp_predicted', 'TMPE prediction', SECONDARY_COLOR, '+'),
+        ([row for row in rows if row['signed_error_pct'] is None], 'ct_measured', 'cp_measured',
+         'NASA measurement without comparison', '#64748b', 'x'),
+    ):
+        points = [(row[key_x], row[key_y]) for row in values if row[key_x] is not None and row[key_y] is not None]
+        if points:
+            x, y = zip(*points)
+            power.scatter(x, y, label=label, c=color, marker=marker, s=25, alpha=.78)
+    if power.collections:
+        power.legend(loc='upper left', frameon=False)
+    power.set_ylabel(r'Power coefficient $C_P$')
+
+    residual.axhline(0, color='#475569', linewidth=.8)
+    residual.axhspan(-tolerance_pct, tolerance_pct, color='#dcece5', label=f'±{tolerance_pct:g}% tolerance')
+    for status, color in (('PASS', PRIMARY_COLOR), ('FAIL', '#a53c28')):
+        points = [(row['ct_input'], row['signed_error_pct']) for row in compared if row['comparison_status'] == status]
+        if points:
+            x, y = zip(*points)
+            residual.scatter(x, y, color=color, s=18, label='Within tolerance' if status == 'PASS' else 'Outside tolerance')
+    if compared:
+        extent = max(2, max(abs(row['signed_error_pct']) for row in compared))
+        residual.set_ylim(-1.12 * extent, 1.12 * extent)
+    else:
+        residual.text(.5, .55, 'No power coefficients could be compared', transform=residual.transAxes,
+                      ha='center', color='#475569')
+    residual.set_ylabel('Signed error (%)')
+    residual.set_xlabel(r'Thrust coefficient $C_T$')
+    residual.legend(loc='upper right', frameon=False, fontsize=8)
+    for axis in (power, residual):
+        axis.grid(color=GRID_COLOR, linewidth=.7)
+        axis.set_axisbelow(True)
+    figure.savefig(path, dpi=170, facecolor='white')
+
+
 def coefficient_figure(tables_by_coefficient, rows):
     """Show the source samples by flap pair, mast angle and Mach band."""
     tables = [table for coefficient_tables in tables_by_coefficient.values() for table in coefficient_tables]

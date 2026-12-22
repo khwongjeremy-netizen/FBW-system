@@ -1734,13 +1734,15 @@ def skipped_transition_rotor_audit():
     return fields
 
 
+XV15_GTRS_ROTOR_GEOMETRY = (25, 3, 14 / 12, -15, 2.5)  # CR-166536 pp. B-16–B-17.
+
+
 def xv15_gtrs_blade_inputs(aircraft):
     """Load two-report defaults for the project's nominal XV-15 rotor."""
     geometry = (aircraft.rotor_diameter_ft, aircraft.rotor_blades_per_hub, aircraft.blade_chord_ft,
                 aircraft.rotor_delta3_deg, aircraft.rotor_precone_deg)
-    expected = (25, 3, 14 / 12, -15, 2.5)
     if not all(value is not None and math.isclose(value, nominal, rel_tol=1e-12)
-               for value, nominal in zip(geometry, expected)):
+               for value, nominal in zip(geometry, XV15_GTRS_ROTOR_GEOMETRY)):
         return None
     values, provenance = XV15_HY_BLADE['xv15_hy_blade_inputs']()
     return XV15InPlaneState(source='NASA CR-166536 and CR-166537 XV-15 rotor inputs',
@@ -1910,6 +1912,27 @@ def in_plane_input_provenance(state, field):
     return status, state.source.strip() if isinstance(state.source, str) else ''
 
 
+XV15_BLADE_DRAG_INPUTS = (
+    ('blade_drag_delta0', 'blade drag delta_0', '1'),
+    ('blade_drag_delta1_per_rad', 'blade drag delta_1', '1/rad'),
+    ('blade_drag_delta2_per_rad2', 'blade drag delta_2', '1/rad^2'),
+    ('cdmax', 'CDMAX', '1'), ('cdalph', 'CDALPH', '1'), ('cdlim', 'CDLIM', '1'),
+    ('cdmach', 'CDMACH', '1'), ('cdfact', 'CDFACT', '1'),
+)
+
+
+def xv15_blade_drag(delta0, delta1, delta2, cdmax, cdalph, cdlim, cdmach, cdfact, alpha, mach):
+    """Evaluate the effective blade drag in CR-166536 p. A-22."""
+    # CDLIM is the positive onset Mach. The negative CDRISE at the CR-166537
+    # A-31 trim point distinguishes subtraction from addition.
+    correction = rotor_input_number(cdalph * alpha + cdfact * (max(mach, cdmach) - cdlim))
+    if correction is not None:
+        raw_drag = rotor_input_number(delta0 + alpha * (delta1 + alpha * delta2) + max(0, correction))
+        if raw_drag is not None:
+            return min(cdmax, raw_drag)
+    return None
+
+
 def calculate_xv15_blade_performance(state, *, mu, tip_mach, mast_angle_deg, density, radius, tip_speed,
                                     solidity, blade_count, thrust_n, omega_effective, precone_rad,
                                     precone_source, reference_assumed=False):
@@ -2055,29 +2078,11 @@ def calculate_xv15_blade_performance(state, *, mu, tip_mach, mast_angle_deg, den
 
     drag_coefficients = tuple(
         (label, supplied(field, getattr(state, field), units, 'pp. A-9, A-22', nonnegative=field == 'cdmax'))
-        for field, label, units in (
-            ('blade_drag_delta0', 'blade drag delta_0', '1'),
-            ('blade_drag_delta1_per_rad', 'blade drag delta_1', '1/rad'),
-            ('blade_drag_delta2_per_rad2', 'blade drag delta_2', '1/rad^2'),
-            ('cdmax', 'CDMAX', '1'), ('cdalph', 'CDALPH', '1'), ('cdlim', 'CDLIM', '1'),
-            ('cdmach', 'CDMACH', '1'), ('cdfact', 'CDFACT', '1'),
-        )
+        for field, label, units in XV15_BLADE_DRAG_INPUTS
     )
-
-    def blade_drag(delta0, delta1, delta2, cdmax, cdalph, cdlim, cdmach, cdfact, alpha, mach):
-        # Use CDLIM as a positive onset Mach. The negative CDRISE at the
-        # CR-166537 A-31 trim point distinguishes subtraction from addition.
-        correction = cdalph * alpha + cdfact * (max(mach, cdmach) - cdlim)
-        correction = rotor_input_number(correction)
-        if correction is not None:
-            raw_drag = rotor_input_number(delta0 + alpha * (delta1 + alpha * delta2) + max(0, correction))
-            if raw_drag is not None:
-                return min(cdmax, raw_drag)
-        return None
-
     cd = calculate('blade_cd', '1', 'p. A-22, blade drag Cd',
                    (*drag_coefficients, ('blade alpha_r', alpha_r), ('tip Mach', tip_mach)),
-                   blade_drag, nonnegative=True)
+                   xv15_blade_drag, nonnegative=True)
     cdf = calculate('derived_cdf', '1', 'p. A-22, Cdf = Cd / (n_b a_R)',
                     (('blade drag Cd', cd), ('blade count n_b', blade_count), ('effective lift slope a_R', lift_slope)),
                     lambda drag, blades, slope: drag / (blades * slope), nonnegative=True)
@@ -2331,6 +2336,12 @@ def calculate_xv15_in_plane_forces(state, *, xi, mu, lambda_zero, p_hat, q_hat,
     return h, y, audit
 
 
+def xv15_profile_power_factor(profile_drag_factor, total_inflow, mu, coning_term=0.0):
+    """Profile term in CR-166536 p. A-32, per Q6 times effective tip speed."""
+    return (profile_drag_factor * math.hypot(1, (4 / 3) * total_inflow)
+            * (.75 + (2 / 3) * mu * mu - coning_term))
+
+
 def calculate_xv15_shaft_power(*, shaft_omega_rad_s, effective_tip_speed_mps, q6_n, mu,
                                total_inflow, induced_inflow, inflow_distribution, cs2, cc1, cc3,
                                lateral_cyclic_rad, longitudinal_cyclic_rad,
@@ -2385,8 +2396,7 @@ def calculate_xv15_shaft_power(*, shaft_omega_rad_s, effective_tip_speed_mps, q6
         - pitch_flap_term
     )
     coning_term = coning_rad * mu * q_hat if q_hat != 0 and mu != 0 else 0.0
-    profile_factor = (profile_drag_factor * math.hypot(1, (4 / 3) * total_inflow)
-                      * (.75 + (2 / 3) * mu * mu - coning_term))
+    profile_factor = xv15_profile_power_factor(profile_drag_factor, total_inflow, mu, coning_term)
     power_scale = q6_n * effective_tip_speed_mps
     lift_power = power_scale * lift_factor
     profile_power = power_scale * profile_factor
@@ -2397,6 +2407,63 @@ def calculate_xv15_shaft_power(*, shaft_omega_rad_s, effective_tip_speed_mps, q6
         return result
     result.update(status='PROVISIONAL', lift_power_w=lift_power, profile_power_w=profile_power,
                   shaft_power_w=shaft_power, shaft_power_shp=shaft_power / SHP_TO_W, shaft_torque_nm=torque)
+    return result
+
+
+def calculate_xv15_isolated_hover(ct, tip_mach):
+    """Predict XV-15 metal-blade power at prescribed thrust in isolated hover.
+
+    C_T uses shaft tip speed ΩR. With zero freestream in the axisymmetric
+    model, total inflow equals induced inflow. The induced power term is
+    T times induced speed, and the profile term uses CR-166536 A-22/A-32.
+    All calculations are normalized by ρ A (ΩR)² for thrust and by
+    ρ A (ΩR)³ for power. Neither blade pitch nor atmospheric density is
+    required by this thrust-conditioned model.
+    """
+    result = dict(status='UNAVAILABLE', reason='', cp_predicted=None, cp_induced=None, cp_profile=None,
+                  induced_inflow_ratio=None, inflow_iterations=None, inflow_status=None,
+                  blade_drag_coefficient=None, solidity=None)
+    ct, tip_mach = map(rotor_input_number, (ct, tip_mach))
+    if ct is None or tip_mach is None:
+        result['reason'] = 'Requires finite thrust coefficient and shaft tip Mach.'
+        return result
+    if not 0 < ct <= HOVER_CT_SUGGESTED_MAXIMUM:
+        result.update(status='UNSUPPORTED', reason=(
+            f'Isolated metal-blade hover requires positive C_T up to {HOVER_CT_SUGGESTED_MAXIMUM:g} '
+            '(CR-177436 p. 53).'))
+        return result
+    if not 0 < tip_mach < 1:
+        result.update(status='UNSUPPORTED', reason='Isolated hover requires a positive subsonic shaft tip Mach.')
+        return result
+
+    diameter_ft, blade_count, chord_ft, _, _ = XV15_GTRS_ROTOR_GEOMETRY
+    solidity = rotor_solidity(blade_count, chord_ft, diameter_ft / 2)
+    blade, _ = XV15_HY_BLADE['xv15_hy_blade_inputs']()
+    # Fig. A1-3 uses thrust and DN only through T/DN. Divide both by DN,
+    # then apply the isolated-hover limits for ground and paired-rotor effects.
+    induced, iterations, status, reason = calculate_xv15_induced_inflow(
+        thrust_n=ct, dn_n=1.0, mu=0.0, lambda_zero=0.0,
+        tip_loss_factor=blade['tip_loss_factor'], ground_effect_factor=1.0, washout=None,
+        side_by_side_factor=0.0, tandem_factor=0.0, report_equation=True,
+    )
+    result.update(induced_inflow_ratio=induced, inflow_iterations=iterations, inflow_status=status, solidity=solidity)
+    if status != 'CONVERGED':
+        result['reason'] = reason
+        return result
+
+    # A-20 reduces to the deck's a0 at zero advance ratio and mast angle.
+    lift_slope = blade['blade_lift_a0']
+    alpha_r = 7 * ct / (solidity * lift_slope)
+    drag = xv15_blade_drag(*(blade[field] for field, _, _ in XV15_BLADE_DRAG_INPUTS), alpha_r, tip_mach)
+    if drag is None or drag < 0:
+        result['reason'] = 'The blade-drag equation did not return a finite nonnegative coefficient.'
+        return result
+    q6_over_dn = .5 * solidity * lift_slope
+    cdf = drag / (blade_count * lift_slope)
+    cp_induced = ct * induced
+    cp_profile = q6_over_dn * xv15_profile_power_factor(cdf, induced, mu=0.0)
+    result.update(status='CALCULATED', cp_predicted=cp_induced + cp_profile,
+                  cp_induced=cp_induced, cp_profile=cp_profile, blade_drag_coefficient=drag)
     return result
 
 
@@ -7042,14 +7109,15 @@ def ask_run_choice(prompt, *, default, eof_default=True):
 def select_simulation_mode():
     print('\nTMPE — TILTROTOR MODELING PHYSICS ENGINE')
     print('\nSELECT SIMULATION MODE')
-    print('[1] Custom simulation scenario\n[2] Preprogrammed mathematical test\n[3] NASA trim benchmark\n[4] Exit')
-    choices = {'1': 'custom', '2': 'test', '3': 'benchmark', '4': None}
+    print('[1] Custom simulation scenario\n[2] Preprogrammed mathematical test\n[3] NASA trim benchmark\n'
+          '[4] Exit\n[5] External experimental validation')
+    choices = {'1': 'custom', '2': 'test', '3': 'benchmark', '4': None, '5': 'experimental'}
     try:
         while True:
             answer = input('Simulation mode [1] ').strip() or '1'
             if answer in choices:
                 return choices[answer]
-            print('Choose 1, 2, 3 or 4.')
+            print('Choose a mode from 1 to 5.')
     except (EOFError, KeyboardInterrupt):
         return None
 
@@ -7423,13 +7491,19 @@ def main(argv=None):
     parser.add_argument('--transition-audit', type=Path, help='optional additional path for the complete step audit')
     parser.add_argument('--animation-export', type=Path, help='optional HTML or GIF animation export path')
     parser.add_argument('--plots', choices=('coefficients', 'history', 'all'), help='save PNG plots in the run folder')
+    parser.add_argument('--cp-tolerance-pct', type=float, metavar='PERCENT',
+                        help='experimental mode maximum absolute percentage error per power coefficient (default 15)')
     standalone = parser.add_mutually_exclusive_group()
-    standalone.add_argument('--mode', choices=('custom', 'test', 'benchmark'),
-                            help='choose the scenario editor, fixed mathematical test, or NASA benchmark')
+    standalone.add_argument('--mode', choices=('custom', 'test', 'benchmark', 'experimental'),
+                            help='choose the scenario editor, mathematical test, NASA trim benchmark, or experimental validation')
     standalone.add_argument('--check-nasa-wing-lookup', action='store_true', help='check an exact NASA CL/CD table point')
     standalone.add_argument('--trim-benchmark', action='store_true', help='run the isolated NASA steady-trim comparison')
+    standalone.add_argument('--experimental-validation', action='store_const', const='experimental', dest='mode',
+                            help='run the external XV-15 isolated-hover validation')
     args = parser.parse_args(argv)
     if args.check_nasa_wing_lookup:
+        if args.cp_tolerance_pct is not None:
+            parser.error('--cp-tolerance-pct requires experimental mode')
         return check_nasa_wing_lookup()
     mode = 'benchmark' if args.trim_benchmark else args.mode
     legacy = mode is None and not sys.stdin.isatty() and not args.non_interactive
@@ -7438,10 +7512,27 @@ def main(argv=None):
     if mode is None:
         print('Simulation cancelled.')
         return 0
-    if mode in ('test', 'benchmark'):
+    if args.cp_tolerance_pct is not None and mode != 'experimental':
+        parser.error('--cp-tolerance-pct requires experimental mode')
+    if mode in ('test', 'benchmark', 'experimental'):
         overrides = [setting.option for setting in settings if getattr(args, setting.key) is not None]
         if overrides:
             parser.error(f'{mode} mode uses reference inputs. Choose custom mode to set {", ".join(overrides)}')
+    if mode == 'experimental':
+        if args.animate or args.animation_export or args.transition_audit or args.plots:
+            parser.error('experimental mode generates its own reports and graph without simulation or animation exports')
+        validation = runpy.run_path(str(PROJECT_DIR / 'tmpe_experimental_validation.py'))
+        tolerance = args.cp_tolerance_pct
+        if tolerance is None:
+            tolerance = validation['DEFAULT_CP_TOLERANCE_PCT']
+        if not math.isfinite(tolerance) or tolerance < 0:
+            parser.error('--cp-tolerance-pct must be finite and nonnegative')
+        try:
+            return validation['run_xv15_experimental'](DATA_DIR, args.output_dir, calculate_xv15_isolated_hover,
+                                                       tolerance_pct=tolerance)
+        except (OSError, ValueError) as exc:
+            print(f'Experimental validation could not complete: {exc}', file=sys.stderr)
+            return 1
     if mode == 'benchmark':
         return XV15_TRIM_BENCHMARK['report_xv15_trim_benchmark'](
             aircraft, XV15RotorInputs, XV15RotorOperatingPoint, XV15InPlaneState, calculate_xv15_rotor_flow,

@@ -5,10 +5,10 @@ Educational Python prototype that integrates an XV-15 takeoff, nacelle transitio
 ## Usage
 
 ```bash
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py'
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --mode custom
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --mode test --non-interactive --no-animate
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' --mode benchmark
+python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py
+python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py --mode custom
+python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py --mode test --non-interactive --no-animate
+python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py --mode benchmark
 python3 -B -m unittest discover -s tests -v
 ```
 
@@ -17,6 +17,20 @@ From a terminal, the first command opens the mode menu. The custom editor prompt
 The fixed mathematical test starts stationary and level on the runway at 1.225 kg/m³ and 15 °C with calm wind, 5,896.70081 kg mass, 565 RPM, prototype CT 0.0102, and 40° flap / 25° flaperon. Phase 1 runs for 10 s, conversion ramps the nacelles from 90° to 0° over 12 s, and Phase 2 runs for 20 s. The total is 42 s. `--trim-benchmark` is the original entry point for the isolated NASA steady-trim comparison. `--check-nasa-wing-lookup` checks an exact CL/CD table point.
 
 Run the separate preliminary Figure A-12 flight-test preflight with `python3 MY_physics_engine/xv15_flight_test_benchmark.py`. It saves a CSV, a PNG (requires Matplotlib), and a report under `output/`. Exit status 1 indicates that the engine could not establish the conditions needed to evaluate flight-test shaft power. Use `--output-dir` to select a different parent directory.
+
+### External experimental validation
+
+```bash
+python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py --mode experimental
+```
+
+Use a Python environment with Matplotlib for the PNG. The mode is also available as menu item 5 or `--experimental-validation`. Each run writes `points.csv`, `power_coefficient_comparison.png`, and `summary.txt` to a unique folder under `output/`. Set `--output-dir` to choose the parent folder.
+
+TMPE compares its predicted power coefficient with the wind-corrected measurements for the full-scale XV-15 metal-blade rotor at NASA Ames. It takes the prescribed thrust coefficient and tip Mach from the original test report, matched by run and point. The engine solves induced inflow and calculates induced and profile power in coefficient space. The measured power coefficient enters the scoring calculation only. [NASA CR-2017-219486, Table A-2](https://ntrs.nasa.gov/api/citations/20180000109/downloads/20180000109.pdf#page=74) · [NASA TM-86833, Appendix A](https://ntrs.nasa.gov/api/citations/19860005773/downloads/19860005773.pdf#page=11) · [NASA CR-166536, Appendix A](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=88)
+
+The comparison evaluates power at a supplied thrust in isolated, axisymmetric hover. A control-driven replay would require calibrated blade pitch, cyclic control and flap states. Installed rotor effects, ground effect, forward flight, climb and transition fall outside this mode. The CSV retains unsupported points and flags missing or inconsistent operating records with blank predictions and a reason.
+
+The default pass threshold is 15% absolute relative error in power coefficient at each evaluated point. Change it with `--cp-tolerance-pct`. The run exits with status 0 when it produces the artifacts, evaluates every supported point and meets the threshold. It exits with status 1 for a failed assertion or report error. Physically unsupported points are counted separately.
 
 ### Custom settings
 
@@ -37,7 +51,7 @@ The illustrative mode integrates position, velocity, attitude, and body rates th
 A completed 0.98 s custom run with a west wind, an eastward initial heading, and a runway at 640 m MSL can be reproduced with this command.
 
 ```bash
-python3 'MY_physics_engine/tiltrotor_modeling_physics_engine(TMPE).py' \
+python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py \
   --mode custom --non-interactive --no-animate \
   --wind-speed 4 --wind-from 270 --air-density 1.18 --temperature 12 \
   --ground-elevation 640 --start-position 10:20:100 \
