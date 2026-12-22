@@ -46,6 +46,7 @@ XV15_TRIM_BENCHMARK = runpy.run_path(str(PROJECT_DIR / 'xv15_trim_benchmark.py')
 XV15_HY_INPUTS = runpy.run_path(str(PROJECT_DIR / 'xv15_hy_inputs.py'))
 XV15_HY_BLADE = runpy.run_path(str(PROJECT_DIR / 'xv15_hy_blade.py'))
 XV15_HY_INFLOW = runpy.run_path(str(PROJECT_DIR / 'xv15_hy_inflow.py'))
+VALIDATION_PHYSICS = runpy.run_path(str(PROJECT_DIR / 'tmpe_validation_prediction.py'))
 calculate_xv15_induced_inflow = XV15_HY_INFLOW['calculate_xv15_induced_inflow']
 rotor_input_number = XV15_HY_INFLOW['rotor_input_number']
 G = 9.80665
@@ -7108,16 +7109,14 @@ def ask_run_choice(prompt, *, default, eof_default=True):
 
 def select_simulation_mode():
     print('\nTMPE — TILTROTOR MODELING PHYSICS ENGINE')
-    print('\nSELECT SIMULATION MODE')
-    print('[1] Custom simulation scenario\n[2] Preprogrammed mathematical test\n[3] NASA trim benchmark\n'
-          '[4] Exit\n[5] External experimental validation')
-    choices = {'1': 'custom', '2': 'test', '3': 'benchmark', '4': None, '5': 'experimental'}
+    print('\n[1] Custom Flight Simulation\n[2] Custom Experimental Validation\n[3] Exit')
+    choices = {'1': 'custom', '2': 'experimental', '3': None}
     try:
         while True:
             answer = input('Simulation mode [1] ').strip() or '1'
             if answer in choices:
                 return choices[answer]
-            print('Choose a mode from 1 to 5.')
+            print('Choose a mode from 1 to 3.')
     except (EOFError, KeyboardInterrupt):
         return None
 
@@ -7472,8 +7471,15 @@ def simulate_strict_scenario(aircraft, environment, polar, initial, config, time
     return trace
 
 
+def predict_validation_condition(values):
+    return VALIDATION_PHYSICS['predict_condition'](
+        values, calculate_hover=calculate_xv15_isolated_hover, calculate_shaft_power=calculate_xv15_shaft_power,
+        hover_rotor_diameter_m=XV15_GTRS_ROTOR_GEOMETRY[0] * .3048, watts_per_hp=SHP_TO_W,
+    )
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='TMPE XV-15 prototype · takeoff, nacelle transition, forward flight')
+    parser = argparse.ArgumentParser(description='TMPE XV-15 prototype · custom flight simulation and experimental validation')
     aircraft = Aircraft()
     settings = scenario_inputs(aircraft)
     for setting in settings:
@@ -7491,36 +7497,63 @@ def main(argv=None):
     parser.add_argument('--transition-audit', type=Path, help='optional additional path for the complete step audit')
     parser.add_argument('--animation-export', type=Path, help='optional HTML or GIF animation export path')
     parser.add_argument('--plots', choices=('coefficients', 'history', 'all'), help='save PNG plots in the run folder')
-    parser.add_argument('--cp-tolerance-pct', type=float, metavar='PERCENT',
-                        help='experimental mode maximum absolute percentage error per power coefficient (default 15)')
+    parser.add_argument('--cp-tolerance-pct', type=float, metavar='PERCENT', help=argparse.SUPPRESS)
+    validation_inputs = parser.add_mutually_exclusive_group()
+    validation_inputs.add_argument('--validation-inputs', type=Path, metavar='CSV',
+                                   help='operating conditions for custom experimental validation')
+    validation_inputs.add_argument('--validation-run', action='append', type=Path, metavar='FOLDER',
+                                   help='compare a saved validation prediction (repeat for additional folders)')
+    parser.add_argument('--validation-reference', type=Path, metavar='CSV',
+                        help='held-out measurements to load after saving the validation predictions')
     standalone = parser.add_mutually_exclusive_group()
     standalone.add_argument('--mode', choices=('custom', 'test', 'benchmark', 'experimental'),
-                            help='choose the scenario editor, mathematical test, NASA trim benchmark, or experimental validation')
-    standalone.add_argument('--check-nasa-wing-lookup', action='store_true', help='check an exact NASA CL/CD table point')
-    standalone.add_argument('--trim-benchmark', action='store_true', help='run the isolated NASA steady-trim comparison')
+                            metavar='{custom,experimental}', help='choose custom flight simulation or experimental validation')
+    standalone.add_argument('--check-nasa-wing-lookup', action='store_true', help=argparse.SUPPRESS)
+    standalone.add_argument('--trim-benchmark', action='store_true', help=argparse.SUPPRESS)
     standalone.add_argument('--experimental-validation', action='store_const', const='experimental', dest='mode',
-                            help='run the external XV-15 isolated-hover validation')
+                            help='run custom experimental validation')
+    standalone.add_argument('--xv15-hover-regression', action='store_const', const='hover_regression', dest='mode',
+                            help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    validation_options = args.validation_inputs or args.validation_run or args.validation_reference
     if args.check_nasa_wing_lookup:
-        if args.cp_tolerance_pct is not None:
-            parser.error('--cp-tolerance-pct requires experimental mode')
+        if args.cp_tolerance_pct is not None or validation_options:
+            parser.error('--check-nasa-wing-lookup cannot be combined with validation options')
         return check_nasa_wing_lookup()
-    mode = 'benchmark' if args.trim_benchmark else args.mode
+    mode = 'benchmark' if args.trim_benchmark else args.mode or ('experimental' if validation_options else None)
     legacy = mode is None and not sys.stdin.isatty() and not args.non_interactive
     if mode is None:
         mode = 'custom' if legacy or args.non_interactive else select_simulation_mode()
     if mode is None:
         print('Simulation cancelled.')
         return 0
-    if args.cp_tolerance_pct is not None and mode != 'experimental':
-        parser.error('--cp-tolerance-pct requires experimental mode')
-    if mode in ('test', 'benchmark', 'experimental'):
+    if args.cp_tolerance_pct is not None and mode != 'hover_regression':
+        parser.error('--cp-tolerance-pct requires --xv15-hover-regression')
+    if validation_options and mode != 'experimental':
+        parser.error('--validation-inputs, --validation-run and --validation-reference require experimental mode')
+    if mode in ('test', 'benchmark', 'experimental', 'hover_regression'):
         overrides = [setting.option for setting in settings if getattr(args, setting.key) is not None]
         if overrides:
-            parser.error(f'{mode} mode uses reference inputs. Choose custom mode to set {", ".join(overrides)}')
+            parser.error(f'{mode} mode does not use flight simulation options {", ".join(overrides)}')
     if mode == 'experimental':
         if args.animate or args.animation_export or args.transition_audit or args.plots:
-            parser.error('experimental mode generates its own reports and graph without simulation or animation exports')
+            parser.error('experimental mode generates its own reports and state plots')
+        interactive = sys.stdin.isatty() and not args.non_interactive
+        if args.validation_run and not args.validation_reference:
+            parser.error('--validation-run requires --validation-reference')
+        if not interactive and not (args.validation_inputs or args.validation_run):
+            parser.error('experimental mode requires --validation-inputs or --validation-run for non-interactive use')
+        validation = runpy.run_path(str(PROJECT_DIR / 'tmpe_experimental_validation.py'))
+        try:
+            return validation['run_custom_validation'](args, VALIDATION_PHYSICS, predict_validation_condition,
+                                                       interactive=interactive)
+        except (EOFError, KeyboardInterrupt):
+            print('\nExperimental validation cancelled.')
+            return 0
+        except (OSError, ValueError) as exc:
+            print(f'Experimental validation could not complete — {exc}', file=sys.stderr)
+            return 1
+    if mode == 'hover_regression':
         validation = runpy.run_path(str(PROJECT_DIR / 'tmpe_experimental_validation.py'))
         tolerance = args.cp_tolerance_pct
         if tolerance is None:

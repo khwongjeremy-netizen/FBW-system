@@ -7,30 +7,52 @@ Educational Python prototype that integrates an XV-15 takeoff, nacelle transitio
 ```bash
 python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py
 python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py --mode custom
-python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py --mode test --non-interactive --no-animate
-python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py --mode benchmark
-python3 -B -m unittest discover -s tests -v
-```
-
-From a terminal, the first command opens the mode menu. The custom editor prompts for basic inputs and offers advanced settings before the review. Enter keeps the displayed value, and typing `default` restores an individual setting. From the review, confirm, edit, restore all defaults, or cancel.
-
-The fixed mathematical test starts stationary and level on the runway at 1.225 kg/m³ and 15 °C with calm wind, 5,896.70081 kg mass, 565 RPM, prototype CT 0.0102, and 40° flap / 25° flaperon. Phase 1 runs for 10 s, conversion ramps the nacelles from 90° to 0° over 12 s, and Phase 2 runs for 20 s. The total is 42 s. `--trim-benchmark` is the original entry point for the isolated NASA steady-trim comparison. `--check-nasa-wing-lookup` checks an exact CL/CD table point.
-
-Run the separate preliminary Figure A-12 flight-test preflight with `python3 MY_physics_engine/xv15_flight_test_benchmark.py`. It saves a CSV, a PNG (requires Matplotlib), and a report under `output/`. Exit status 1 indicates that the engine could not establish the conditions needed to evaluate flight-test shaft power. Use `--output-dir` to select a different parent directory.
-
-### External experimental validation
-
-```bash
 python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py --mode experimental
 ```
 
-Use a Python environment with Matplotlib for the PNG. The mode is also available as menu item 5 or `--experimental-validation`. Each run writes `points.csv`, `power_coefficient_comparison.png`, and `summary.txt` to a unique folder under `output/`. Set `--output-dir` to choose the parent folder.
+From a terminal, the first command opens the menu with **Custom Flight Simulation** and **Custom Experimental Validation**. The flight editor prompts for basic inputs and offers advanced settings before the review. Enter keeps the displayed value, and typing `default` restores an individual setting. From the review, confirm, edit, restore all defaults, or cancel.
 
-TMPE compares its predicted power coefficient with the wind-corrected measurements for the full-scale XV-15 metal-blade rotor at NASA Ames. It takes the prescribed thrust coefficient and tip Mach from the original test report, matched by run and point. The engine solves induced inflow and calculates induced and profile power in coefficient space. The measured power coefficient enters the scoring calculation only. [NASA CR-2017-219486, Table A-2](https://ntrs.nasa.gov/api/citations/20180000109/downloads/20180000109.pdf#page=74) · [NASA TM-86833, Appendix A](https://ntrs.nasa.gov/api/citations/19860005773/downloads/19860005773.pdf#page=11) · [NASA CR-166536, Appendix A](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=88)
+### Custom Experimental Validation
 
-The comparison evaluates power at a supplied thrust in isolated, axisymmetric hover. A control-driven replay would require calibrated blade pitch, cyclic control and flap states. Installed rotor effects, ground effect, forward flight, climb and transition fall outside this mode. The CSV retains unsupported points and flags missing or inconsistent operating records with blank predictions and a reason.
+Choose menu item 2 to enter one operating condition or import a CSV. After TMPE saves the predictions, you can enter the reference measurements for one case, import a separate measurement CSV, or skip the comparison. Use `--validation-inputs` and `--validation-reference` to run a batch from the terminal. Use a Python environment with Matplotlib to render the PNGs.
 
-The default pass threshold is 15% absolute relative error in power coefficient at each evaluated point. Change it with `--cp-tolerance-pct`. The run exits with status 0 when it produces the artifacts, evaluates every supported point and meets the threshold. It exits with status 1 for a failed assertion or report error. Physically unsupported points are counted separately.
+```bash
+python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py \
+  --mode experimental --non-interactive --validation-inputs conditions.csv \
+  --validation-reference measurements.csv --output-dir output
+```
+
+The operating CSV requires a unique `test_id` for each row. Blank numeric fields record unknowns. Use `source` for a row-level citation and `<field>_source` to give an individual field its own citation. TMPE records the file and line for each imported row. These two illustrative operating rows exercise the single-rotor model.
+
+```csv
+test_id,model,rotor_rpm,thrust_coefficient,temperature_c,air_density_kg_m3,source
+hover-low,isolated_hover,589,0.008,15,1.225,Illustrative operating conditions
+hover-high,isolated_hover,589,0.012,15,1.225,Illustrative operating conditions
+```
+
+The measurement CSV uses `test_id,power_basis,calibrated_airspeed_kt,shaft_power_hp,source`. Match the operating `test_id` and use one row per measured shaft basis for that test. Valid bases are `single_rotor_shaft`, `left_rotor_shaft`, `right_rotor_shaft`, and `combined_rotor_shaft`. Use actual shaft measurements on the stated basis. Measured CAS is optional for shaft-power error and supplies the measurement's horizontal coordinate when available. Signed percentage error is `100 × (calculated − measured) / |measured|`. It is unavailable when either result is missing or the measurement is zero.
+
+To compare against an existing saved prediction, pass its folder with `--validation-run`. Repeat the option for a batch. This refreshes the comparison artifacts in those folders and keeps the saved inputs and predictions.
+
+```bash
+python3 MY_physics_engine/tiltrotor_modeling_physics_engine_TMPE.py \
+  --validation-run output/tmpe_validation_EXAMPLE --validation-reference measurements.csv
+```
+
+Every test gets a unique directory with `inputs.json`, `prediction.json`, `blockers.json`, `comparison.json`, `percentage_errors.csv`, and `summary.txt`. When calculated states exist, `calculated_states.png` plots the available values from the steady operating point. `power_vs_airspeed.png` requires both calculated CAS and calculated shaft power. Experimental points use their own measured CAS and shaft horsepower, with separate symbols for each series and separate panels for each shaft basis. A multi-test run also saves a batch index, aggregate errors, and an aggregate graph when supported. JSON `null` and blank error cells represent unavailable values.
+
+#### What the validation models calculate
+
+- **Calibrated airspeed** uses independently supplied `true_airspeed_mps`, `temperature_c`, and `static_pressure_pa`. When static pressure is absent, TMPE can derive it from `air_density_kg_m3` and temperature using the dry-air ideal gas law. TMPE calculates subsonic pitot impact pressure and finds the equivalent speed at standard sea level. The result assumes ideal free-stream sensing. Real pitot installation and instrument corrections require independent calibration data. [NACA TR-837](https://ntrs.nasa.gov/citations/19930091914)
+- **`isolated_hover`** computes shaft power for one uninstalled XV-15 metal-blade rotor in stationary hover. Supply `rotor_rpm`, `temperature_c`, `air_density_kg_m3` or `static_pressure_pa`, and exactly one of `thrust_coefficient` or `rotor_thrust_n`. True airspeed defaults to zero for this model. It uses the existing prescribed-thrust induced-inflow and profile-drag equations, scaled with density, disk area, and shaft tip speed. Installed wake, ground effect, and aircraft trim require other models. [NASA CR-166536, Appendix A](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=88)
+- **`resolved_rotor`** computes provisional shaft power from independently resolved per-rotor states using the existing A-32 lift/inflow and profile power equations. Prefix the following fields with `left_` or `right_` as applicable. `shaft_omega_rad_s`, `effective_tip_speed_mps`, `q6_n`, `mu`, `total_inflow`, `induced_inflow`, `inflow_distribution`, `cs2`, `cc1`, `cc3`, `lateral_cyclic_rad`, `longitudinal_cyclic_rad`, `longitudinal_flap_rad`, `lateral_flap_rad`, `p_hat`, `q_hat`, and `profile_drag_factor`. Rates, angles, and aerodynamic coefficients follow the local wind-mast convention. Add `delta3_tan` for nonzero normalized rates and `coning_rad` for a nonzero `q_hat × mu` term. Both sides must calculate independently for combined shaft power. [A-32 equation](https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf#page=100) · [TMPE shaft-power audit](docs/TMPE_SHAFT_POWER_CHECKPOINT.md)
+- **`aircraft_trim`** is the default assessment. It records available air data and operating configuration (`mass_kg`, `nacelle_deg`, `flap_deg`, `flaperon_deg`, `height_agl_m`, and `pitch_deg`). Installed-aircraft shaft power remains unavailable until TMPE has coupled thrust, induced-inflow and steady flap closure, control mixing and trim, the operating CG and geometry, and applicable wake, ground and airframe loads for the force and moment balance. A Figure A-12-style validation also requires matched flight-test conditions and the measured shaft basis for each point. [TMPE shaft-power audit](docs/TMPE_SHAFT_POWER_CHECKPOINT.md) · [NASA SP-2000-4517 Figure A-12](https://www.nasa.gov/wp-content/uploads/2023/04/sp-4517.pdf#page=156)
+
+See the equations, source documents, and model gaps in the [experimental validation physics audit](docs/TMPE_VALIDATION_PHYSICS_AUDIT.md).
+
+#### Internal regression checks
+
+Run `python3 -B -m unittest discover -s tests -v` for the regression suite. The fixed mathematical flight, NASA A-31 steady-trim check, and NASA isolated-hover power-coefficient check retain their internal entry points `--mode test --non-interactive --no-animate`, `--trim-benchmark`, and `--xv15-hover-regression`. The isolated-hover regression still accepts `--cp-tolerance-pct`.
 
 ### Custom settings
 

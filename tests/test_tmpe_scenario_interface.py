@@ -23,11 +23,14 @@ class ScenarioInterfaceTests(unittest.TestCase):
             return tmpe.reviewed_scenario(self.settings, args, self.preview, mode=mode)
 
     def test_mode_menu_defaults_retries_and_cancels(self):
-        for entered, expected in ((['bad', ''], 'custom'), (['2'], 'test'), (['3'], 'benchmark'), (['4'], None)):
+        for entered, expected in ((['bad', ''], 'custom'), (['2'], 'experimental'), (['3'], None)):
             with (self.subTest(entered=entered), patch('builtins.input', side_effect=entered),
                   contextlib.redirect_stdout(io.StringIO()) as output):
                 self.assertEqual(tmpe.select_simulation_mode(), expected)
-                self.assertIn('NASA trim benchmark', output.getvalue())
+                self.assertIn('Custom Flight Simulation', output.getvalue())
+                self.assertIn('Custom Experimental Validation', output.getvalue())
+                self.assertNotIn('NASA trim benchmark', output.getvalue())
+                self.assertNotIn('Preprogrammed mathematical test', output.getvalue())
         with patch('builtins.input', side_effect=EOFError), contextlib.redirect_stdout(io.StringIO()):
             self.assertIsNone(tmpe.select_simulation_mode())
 
