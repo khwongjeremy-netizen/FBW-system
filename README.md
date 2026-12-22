@@ -16,6 +16,8 @@ From a terminal, the first command opens the mode menu. The custom editor prompt
 
 The fixed mathematical test starts stationary and level on the runway at 1.225 kg/m³ and 15 °C with calm wind, 5,896.70081 kg mass, 565 RPM, prototype CT 0.0102, and 40° flap / 25° flaperon. Phase 1 runs for 10 s, conversion ramps the nacelles from 90° to 0° over 12 s, and Phase 2 runs for 20 s. The total is 42 s. `--trim-benchmark` is the original entry point for the isolated NASA steady-trim comparison. `--check-nasa-wing-lookup` checks an exact CL/CD table point.
 
+Run the separate preliminary Figure A-12 flight-test preflight with `python3 MY_physics_engine/xv15_flight_test_benchmark.py`. It saves a CSV, a PNG (requires Matplotlib), and a report under `output/`. Exit status 1 indicates that the engine could not establish the conditions needed to evaluate flight-test shaft power. Use `--output-dir` to select a different parent directory.
+
 ### Custom settings
 
 | Settings | Units and effect |
