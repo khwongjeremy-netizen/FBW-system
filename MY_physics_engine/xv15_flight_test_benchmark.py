@@ -69,6 +69,7 @@ def audit_trial(tmpe, aircraft, target_kcas):
         nacelle_deg_both=NACELLE_DEG, mast_deg_both=mast_deg, flap_deg=FLAP_DEG,
         rotor_rpm_nominal_each=NOMINAL_ROTOR_RPM, gross_weight_design_lb=DESIGN_WEIGHT_LB,
         gross_mass_design_kg=DESIGN_WEIGHT_LB * .45359237,
+        onboard_fuel_mass_kg=None, onboard_fuel_mass_status='unconfirmed',
         atmosphere_assumed='standard sea level', wind_speed_assumed_mps=0,
         air_density_assumed_kg_m3=DENSITY_KG_M3, temperature_assumed_c=TEMPERATURE_C,
         static_pressure_assumed_pa=101325, body_rates_assumed_rad_s='0, 0, 0',
@@ -144,6 +145,7 @@ def write_report(destination, a31):
         | Nacelles and flaps | 90° on both nacelles, 20° flap | Published helicopter-mode configuration. Flaperon setting requires confirmation. [Figure A-12]({FIGURE_URL}) |
         | Rotor speed | 589 rpm on both rotors | Published helicopter-mode nominal, unconfirmed per point. [SP-2000-4517, printed p. 131]({CHARACTERISTICS_URL}) |
         | Gross weight | 13,000 lb, equivalent to 5,896.70081 kg at standard gravity | Published design weight, unconfirmed per point. [SP-2000-4517, printed p. 132]({WEIGHT_URL}) |
+        | Onboard fuel mass | Unconfirmed for each test point | Figure A-12 gives no test fuel quantity. The proposed gross weight is used directly as total aircraft weight. [Figure A-12]({FIGURE_URL}) |
         | Atmosphere and wind | Standard sea level, 1.225 kg/m³, 15 °C, 101,325 Pa, calm | Proposed scenario. Actual atmospheric conditions and wind are unknown. [U.S. Standard Atmosphere sea-level values](https://ntrs.nasa.gov/api/citations/20060053240/downloads/20060053240.pdf#page=32) |
         | CAS and TAS | Proposed TAS = chart KCAS × 1852/3600 in m/s | Ideal equality at standard sea level. The model audit receives this speed magnitude. Actual test TAS and model-generated CAS are unavailable. [NACA Report 837, Eqs. 1–2]({AIR_DATA_URL}) |
         | Steady state | Hover at 0 KCAS, level forward flight at the other targets, zero body rates | Proposed trim trial. Actual attitude, sideslip, flight path, CG, control positions and height above ground are unknown. |

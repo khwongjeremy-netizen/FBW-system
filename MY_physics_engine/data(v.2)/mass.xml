@@ -15,6 +15,18 @@
       <item name="oil_and_fluids" unit="lb">138</item>
       <item name="additional_payload" unit="lb">899</item>
     </useful_load_breakdown>
+    <fuel_specifications source="S3" scope="aircraft_total" use="reference_only">
+      <wing_fuel_mass unit="lb" location="printed p. 125 / PDF p. 151">1475</wing_fuel_mass>
+      <wing_tank_capacity unit="lb" location="printed p. 126 / PDF p. 152, Figure A-8 item 15" report_label="total fuel">1509</wing_tank_capacity>
+      <reported_onboard_fuel_mass unit="lb" location="printed p. 132 / PDF p. 158, XV-15 Characteristics weight table">1436</reported_onboard_fuel_mass>
+      <comment>
+        - Page 125 describes fuel carried in the wings. Figure A-8 gives total tank fuel. The report does not specify how those two figures relate to usable fuel.
+        - Page 126 describes a removable internal ferry tank and supplies no fuel mass for it.
+        - The 1436 lb fuel entry appears alongside an actual engine-start gross weight of 13248 lb. Figure A-12 onboard fuel mass is unconfirmed.
+        - The 1490 lb S2 entry belongs to its own research useful-load breakdown.
+        - A supplied gross aircraft weight already includes the onboard fuel. Convert the gross value directly to operating mass.
+      </comment>
+    </fuel_specifications>
     <component_weights source="S2" location="p. 5 and p. 11, sec. 3.1.2">
       <weight name="rotor_system_group" unit="lb">1070</weight>
       <weight name="wing_group" unit="lb">873</weight>

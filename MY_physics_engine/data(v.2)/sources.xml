@@ -14,8 +14,9 @@
         - Verify extracted values against the original report before treating them as validated model inputs.
       </comment>
     </source>
-    <source id="S3" title="History of the XV-15" author="NASA" report="NASA SP-2000-4517" url="https://ntrs.nasa.gov/api/citations/20000027499/downloads/20000027499.pdf">
+    <source id="S3" title="History of the XV-15" author="NASA" report="NASA SP-2000-4517" url="https://www.nasa.gov/wp-content/uploads/2023/04/sp-4517.pdf">
       <comment>NotebookLM supplied this report as a source for engine ratings, but its citation column did not identify a page, table, or figure.</comment>
+      <comment>Printed pp. 125, 126, and 132 document the XV-15 fuel specifications recorded in mass.xml.</comment>
     </source>
 <source id="S4" title="Generic Tilt-Rotor Simulation Math Model" author="NASA" report="NASA CR-166536" url="https://rotorcraft.arc.nasa.gov/Publications/files/CR-166536_882.pdf">
   <comment>NotebookLM cited this report for the hover wing-download claim; the supplied table did not include an exact page, equation, or figure citation.</comment>
