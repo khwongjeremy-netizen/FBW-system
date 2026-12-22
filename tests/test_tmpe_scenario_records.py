@@ -10,7 +10,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ENGINE = ROOT / 'MY_physics_engine' / 'tiltrotor_modeling_physics_engine(TMPE).py'
+ENGINE = ROOT / 'MY_physics_engine' / 'tiltrotor_modeling_physics_engine_TMPE.py'
 TMPE = runpy.run_path(str(ENGINE))
 
 

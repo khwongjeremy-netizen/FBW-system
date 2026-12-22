@@ -7,7 +7,7 @@ import runpy
 import unittest
 
 
-ENGINE = Path(__file__).resolve().parents[1] / 'MY_physics_engine' / 'tiltrotor_modeling_physics_engine(TMPE).py'
+ENGINE = Path(__file__).resolve().parents[1] / 'MY_physics_engine' / 'tiltrotor_modeling_physics_engine_TMPE.py'
 TMPE = runpy.run_path(str(ENGINE))
 Environment = TMPE['Environment']
 FlightState = TMPE['FlightState']

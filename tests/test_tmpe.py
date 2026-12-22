@@ -13,7 +13,7 @@ import shutil
 import xml.etree.ElementTree as ET
 import unittest
 
-path = Path(__file__).resolve().parents[1] / 'MY_physics_engine' / 'tiltrotor_modeling_physics_engine(TMPE).py'
+path = Path(__file__).resolve().parents[1] / 'MY_physics_engine' / 'tiltrotor_modeling_physics_engine_TMPE.py'
 spec = importlib.util.spec_from_file_location('tmpe', path)
 tmpe = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = tmpe
