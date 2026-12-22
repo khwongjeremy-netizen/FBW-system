@@ -1,4 +1,4 @@
-"""Blade data and twist integration for the CR-166536 H/Y calculation."""
+"""Blade data and twist integration for the CR-166536 rotor calculations."""
 
 import cmath
 import csv
@@ -42,6 +42,11 @@ def xv15_hy_blade_inputs():
         if field == 'blade_lift_a2':
             values[field] = abs(values[field])
             source += ' | magnitude for subtraction in the A-20 polynomial'
+        if field == 'zero_lift_angle_rad':
+            # The XV-15 deck lists the correction magnitude. A-15 uses
+            # signed incidence, as checked with CR-166535 Figure 5-1.
+            values[field] = -abs(values[field])
+            source += ' | signed incidence for A-15, checked against CR-166535 Figure 5-1'
         sources.append((field, source))
     return values, tuple(sources)
 
@@ -81,7 +86,8 @@ def calculate_blade_twist_terms(twist_stations, rotor_center_pitch_rad, zero_lif
 
     Supply (r/R, pitch_rad) pairs from the tip to the aerodynamic cutout.
     Each adjacent pair represents one linear blade segment. The rotor-center
-    pitch and zero-lift angle use the same datum as the station pitch angles.
+    pitch uses the station pitch datum. Supply the signed angle of attack
+    at zero lift (negative for the XV-15 blade).
     """
     stations = tuple(twist_stations)
     if len(stations) < 2 or stations[0][0] != 1:

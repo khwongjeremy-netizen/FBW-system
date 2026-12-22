@@ -2368,8 +2368,8 @@ def calculate_xv15_shaft_power(*, shaft_omega_rad_s, effective_tip_speed_mps, q6
         result['reason'] = 'Missing or invalid: ' + ', '.join(missing)
         return result
 
-    # A-32 indexed grouping follows the checkpoint transcription. Separate
-    # the flapping squares from the cyclic and delta-three terms.
+    # In A-32 the flap squares and their rate terms combine into two squares.
+    # The cyclic and pitch-flap terms carry their own blade pitch coefficients.
     longitudinal_flap = longitudinal_flap_rad - p_hat
     lateral_flap = lateral_flap_rad - (4 / 3) * inflow_distribution * induced_inflow + q_hat
     cyclic_flap_factor = .5 * cc3 + cs2 * total_inflow

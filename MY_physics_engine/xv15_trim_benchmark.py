@@ -295,7 +295,7 @@ def evaluate_xv15_trim_benchmark(aircraft, inputs_type, operating_point_type, in
 
 
 def report_a31_shaft_power(results):
-    print('\nA-31 SHAFT POWER AND TORQUE — PROVISIONAL SECTION 11 COMPARISON')
+    print('\nA-31 SHAFT POWER AND TORQUE — CONDITIONAL SECTION 11 COMPARISON')
     print('Inputs include printed axial thrust and steady flap angles treated as mast-axis values.')
     print('TMPE iterates induced inflow and calculates blade drag with the supplied thrust. '
           'The default blade deck uses eight aerodynamic segments (CR-166535 p. I-3).')
@@ -305,15 +305,15 @@ def report_a31_shaft_power(results):
             print(f"{side.title()} rotor — UNAVAILABLE | {result['reason']}")
             continue
         power_error, torque_error = result['power_error_pct'], result['torque_error_pct']
-        power_delta = '' if power_error is None else f' ({power_error:+.2f}%)'
-        torque_delta = '' if torque_error is None else f' ({torque_error:+.2f}%)'
+        power_delta = '' if power_error is None else f' ({power_error:+.4f}%)'
+        torque_delta = '' if torque_error is None else f' ({torque_error:+.4f}%)'
         print(f"{side.title()} rotor | {result['shaft_power_shp']:.3f} hp "
               f"({result['shaft_power_w'] / 1000:.3f} kW) vs {result['reference_shp']:g} hp{power_delta} | "
               f"{result['shaft_torque_ft_lbf']:.2f} ft·lbf ({result['shaft_torque_nm']:.2f} N·m) "
               f"vs {result['reference_torque_ft_lbf']:g} ft·lbf{torque_delta}")
         print(f"  Lift/inflow contribution {result['lift_power_w'] / 1000:.3f} kW | "
               f"Profile drag {result['profile_power_w'] / 1000:.3f} kW")
-    print('Signed errors are relative to the printed quantities. A-32 equation grouping requires scan confirmation.')
+    print('Signed errors are relative to the printed quantities. Shaft torque uses power divided by shaft speed.')
     print('An independent trim prediction requires the coupled axial thrust and steady flap equations.')
 
 

@@ -93,7 +93,10 @@ class A31ShaftPowerBenchmarkTests(unittest.TestCase):
         for side, result in results.items():
             with self.subTest(side=side):
                 self.assertEqual(result['status'], 'PROVISIONAL')
-                self.assertGreater(result['shaft_power_shp'], 0)
+                # Independently evaluated by integrating the eight blade segments
+                # and evaluating A-32 with the signed zero-lift incidence.
+                self.assertAlmostEqual(result['shaft_power_shp'], 540.426, places=3)
+                self.assertAlmostEqual(result['profile_power_w'] / WATTS_PER_SHP, 171.6335, delta=.001)
                 self.assertAlmostEqual(result['shaft_torque_nm'] * omega, result['shaft_power_w'])
                 self.assertAlmostEqual(result['shaft_power_w'] / WATTS_PER_SHP, result['shaft_power_shp'])
                 self.assertAlmostEqual(result['reference_shp'], 540.4)
@@ -114,8 +117,52 @@ class A31ShaftPowerBenchmarkTests(unittest.TestCase):
             reports.append(output.getvalue())
         self.assertEqual(reports[0], reports[1])
         self.assertIn('shaft power', reports[0].lower())
-        self.assertIn('provisional', reports[0].lower())
+        self.assertIn('conditional', reports[0].lower())
         self.assertIn('540.4', reports[0])
+
+
+class BladePitchConventionTests(unittest.TestCase):
+    def test_signed_zero_lift_incidence_increases_aerodynamic_pitch(self):
+        blade_data = TMPE['XV15_HY_BLADE']
+        values, _ = blade_data['xv15_hy_blade_inputs']()
+        incidence = values['zero_lift_angle_rad']
+        self.assertAlmostEqual(incidence, math.radians(-1))
+        # For an untwisted blade with zero geometric pitch, the local
+        # aerodynamic pitch is +1 degree at every radial station.
+        cutout = .2
+        terms = blade_data['calculate_blade_twist_terms'](((1, 0), (cutout, 0)), 0, incidence)
+        tw1, tw2, tw3, tw4 = terms['twist_terms_n2']
+        span_moment = (1 - cutout**3) / 3
+        self.assertAlmostEqual(tw2 + tw4, span_moment * math.sin(math.radians(1)))
+        self.assertAlmostEqual(tw1 - tw3, span_moment * math.cos(math.radians(1)))
+
+    def test_gtrsim_hover_example_with_independent_power_and_torque_targets(self):
+        # CR-166535 Figure 5-1, pp. 51–52, left rotor. Use its published
+        # operating state and the Appendix I blade deck.
+        radius = 12.5 * .3048
+        omega = 61.68
+        tip_speed = omega * radius
+        lbf_to_n = .45359237 * 9.80665
+        dn = 657500 * lbf_to_n
+        mu = .0002189
+        blade = TMPE['xv15_gtrs_blade_inputs'](TMPE['Aircraft']())
+        blade = TMPE['replace'](blade, twist_active_segments=8, root_collective_rad=.8324)
+        performance, audit = TMPE['calculate_xv15_blade_performance'](
+            blade, mu=mu, tip_mach=.6848, mast_angle_deg=0,
+            density=dn / (math.pi * radius**2 * tip_speed**2), radius=radius,
+            tip_speed=tip_speed, solidity=3 * (14 / 12) / (math.pi * 12.5), blade_count=3,
+            thrust_n=7328 * lbf_to_n, omega_effective=omega, precone_rad=None, precone_source='',
+        )
+        result = CALCULATE(
+            shaft_omega_rad_s=omega, effective_tip_speed_mps=tip_speed, q6_n=audit['in_plane_q6_n'],
+            mu=mu, total_inflow=.07003, induced_inflow=.07007, inflow_distribution=17.807 * mu,
+            cs2=performance['cs2'], cc1=performance['cc1'], cc3=audit['in_plane_derived_cc3'],
+            lateral_cyclic_rad=0, longitudinal_cyclic_rad=.003838,
+            longitudinal_flap_rad=-.003721, lateral_flap_rad=-.0004219, p_hat=0, q_hat=0,
+            profile_drag_factor=performance['profile_drag_factor'],
+        )
+        self.assertAlmostEqual(result['shaft_power_shp'], 1014, delta=.5)
+        self.assertAlmostEqual(result['shaft_torque_nm'] / (.3048 * lbf_to_n), 9040, delta=3)
 
 
 if __name__ == '__main__':
